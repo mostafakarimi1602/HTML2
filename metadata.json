@@ -1,0 +1,6 @@
+{
+  "name": "NexaControl",
+  "description": "Consent-first remote Android device management and technical support SaaS platform with full Persian (RTL) and English (LTR) support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
