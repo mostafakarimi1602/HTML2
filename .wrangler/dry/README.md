@@ -1,0 +1,1 @@
+This folder contains the built output assets for the worker "nexacontrol-web" generated at 2026-12-22T22:19:56.089Z.
