@@ -936,7 +936,7 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
       }
 
       const targetSessionId = pathname.slice(AUTH_POLICY.endpoints.sessions.length + 1);
-      if (!/^sess_[a-f0-9]{16,64}$/.test(targetSessionId)) {
+      if (!/^[A-Za-z0-9_-]{4,128}$/.test(targetSessionId)) {
         return errorResponse(request, env, 400, 'INVALID_SESSION_ID', 'Invalid session identifier.');
       }
 

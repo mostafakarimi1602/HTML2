@@ -1,10 +1,39 @@
 import { handleAuthRequest } from './auth.ts';
 import type { Env } from './env.ts';
-import { errorResponse } from './http.ts';
+import { errorResponse, handleOptions, jsonResponse } from './http.ts';
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (pathname === '/api/health') {
+      if (request.method === 'OPTIONS') {
+        return handleOptions(request, env);
+      }
+      if (request.method !== 'GET') {
+        return errorResponse(request, env, 405, 'METHOD_NOT_ALLOWED', 'Only GET is supported for /api/health.');
+      }
+      if (!env.DB) {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, service: 'nexacontrol-api', database: 'unconfigured' },
+          503
+        );
+      }
+      try {
+        await env.DB.prepare('SELECT 1 AS ok').first();
+        return jsonResponse(request, env, { ok: true, service: 'nexacontrol-api', database: 'ok' }, 200);
+      } catch {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, service: 'nexacontrol-api', database: 'unavailable' },
+          503
+        );
+      }
+    }
 
     if (url.pathname.startsWith('/api/')) {
       if (!env.DB) {

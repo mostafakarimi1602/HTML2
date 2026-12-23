@@ -571,6 +571,16 @@ test('CORS uses explicit allowlist and Worker entrypoint handles missing DB and 
   });
   assert.equal(blockedCors.headers.get('Access-Control-Allow-Origin'), null);
 
+  const healthOk = await workerEntry.fetch(new Request('https://api.nexacontrol.example/api/health'), h.env);
+  assert.equal(healthOk.status, 200);
+  assert.deepEqual(await healthOk.json(), { ok: true, service: 'nexacontrol-api', database: 'ok' });
+
+  const healthMissingDb = await workerEntry.fetch(
+    new Request('https://api.nexacontrol.example/api/health'),
+    { DB: undefined as unknown as D1Database }
+  );
+  assert.equal(healthMissingDb.status, 503);
+
   const missingDbRes = await workerEntry.fetch(
     new Request('https://api.nexacontrol.example/api/auth/me'),
     { DB: undefined as unknown as D1Database }
