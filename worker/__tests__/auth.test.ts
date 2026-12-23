@@ -302,15 +302,29 @@ test('Same Android-registered credentials work for both web and android login', 
     json: { email: 'shared.user@gmail.com', password: 'SharedPassword7', client: 'web' },
   });
   assert.equal(webLogin.status, 200);
-  const webData = (await webLogin.json()) as { token: string; user: { email: string } };
+  const webSetCookie = webLogin.headers.get('Set-Cookie') || '';
+  assert.ok(webSetCookie.includes('HttpOnly'));
+  assert.ok(webSetCookie.includes('SameSite=Lax'));
+  const webData = (await webLogin.json()) as {
+    token?: string;
+    tokenType: string;
+    csrfToken?: string;
+    user: { email: string };
+  };
   assert.equal(webData.user.email, 'shared.user@gmail.com');
-  assert.ok(webData.token.length >= 32);
+  assert.equal(webData.tokenType, 'Cookie');
+  assert.equal(webData.token, undefined);
+  assert.ok(typeof webData.csrfToken === 'string' && webData.csrfToken.length >= 20);
 
   const androidLogin = await h.call('/api/auth/login', {
     method: 'POST',
     json: { email: 'shared.user@gmail.com', password: 'SharedPassword7', client: 'android' },
   });
   assert.equal(androidLogin.status, 200);
+  assert.equal(androidLogin.headers.get('Set-Cookie'), null);
+  const androidData = (await androidLogin.json()) as { token: string; tokenType: string };
+  assert.equal(androidData.tokenType, 'Bearer');
+  assert.ok(androidData.token.length >= 32);
 
   const wrongPw = await h.call('/api/auth/login', {
     method: 'POST',
@@ -374,10 +388,10 @@ test('GET /api/auth/me validates session, hides secrets, and rejects unauthorize
   });
   assert.equal(afterLogout.status, 401);
 
-  // Expired session rejected
+  // Expired Android Bearer session rejected
   const loginRes = await h.call('/api/auth/login', {
     method: 'POST',
-    json: { email: 'me.check@gmail.com', password: 'SecurePass123', client: 'web' },
+    json: { email: 'me.check@gmail.com', password: 'SecurePass123', client: 'android' },
   });
   const loginData = (await loginRes.json()) as { token: string };
   h.setNow(h.getNow() + 8 * 24 * 60 * 60 * 1000); // +8 days (> 7-day TTL)

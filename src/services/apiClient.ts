@@ -5,11 +5,14 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   token?: string;
+  csrfToken?: string;
+  credentials?: RequestCredentials;
 }
 
 /**
  * HTTP client for NexaControl Cloudflare Workers REST endpoints.
- * When VITE_API_BASE_URL is empty, requests target the same origin (`/api/*`).
+ * When VITE_API_BASE_URL is empty, requests target the same origin (`/api/*`),
+ * enabling HttpOnly cookie sessions through both Wrangler and the Vite dev proxy.
  */
 export async function apiRequest<T>(
   path: string,
@@ -27,12 +30,15 @@ export async function apiRequest<T>(
     if (options.token) {
       headers.Authorization = `Bearer ${options.token}`;
     }
+    if (options.csrfToken) {
+      headers['X-CSRF-Token'] = options.csrfToken;
+    }
 
     const response = await fetch(url, {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      credentials: 'omit',
+      credentials: options.credentials ?? 'include',
       cache: 'no-store',
     });
 

@@ -76,8 +76,11 @@ export interface AuthUser {
 
 export interface AuthSession {
   user: AuthUser;
+  /** Returned only to Android Bearer clients; web sessions use HttpOnly cookies. */
   token?: string;
-  tokenType: 'Bearer';
+  tokenType: 'Bearer' | 'Cookie';
+  /** Session-bound CSRF token returned to web clients and held strictly in memory. */
+  csrfToken?: string;
   sessionId: string;
   issuedAt: string;
   expiresAt: string;

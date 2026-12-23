@@ -128,6 +128,24 @@ export async function sha256Hex(value: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
+/**
+ * Derives a session-bound CSRF token from the raw session token (held only in
+ * the HttpOnly cookie on the browser) and session ID. Cannot be forged cross-site.
+ */
+export async function deriveCsrfToken(rawSessionToken: string, sessionId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`nexacontrol-csrf-v1:${rawSessionToken}:${sessionId}`)
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+export function constantTimeStringEqual(a: string, b: string): boolean {
+  const ab = textEncoder.encode(a);
+  const bb = textEncoder.encode(b);
+  return constantTimeEqual(ab, bb);
+}
+
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '')}`;
 }

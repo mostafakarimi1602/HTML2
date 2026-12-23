@@ -36,7 +36,19 @@ function ScrollManager() {
 }
 
 function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isInitializing } = useAuth();
+  if (isInitializing) {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950"
+        role="status"
+        aria-live="polite"
+      >
+        <div className="h-7 w-7 rounded-full border-2 border-slate-300 dark:border-slate-700 border-t-blue-600 animate-spin" />
+        <span className="sr-only">Loading session</span>
+      </div>
+    );
+  }
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }

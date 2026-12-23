@@ -2,6 +2,8 @@ import { AUTH_POLICY, isGmailAddress, normalizeEmail } from '../src/config/authP
 import type { ActiveSessionItem, AuthSession, AuthUser } from '../src/types/index.ts';
 import type { Env } from './env.ts';
 import {
+  constantTimeStringEqual,
+  deriveCsrfToken,
   dummyVerifyPassword,
   generateId,
   generateOpaqueToken,
@@ -11,10 +13,13 @@ import {
   verifyPassword,
 } from './crypto.ts';
 import {
+  buildClearSessionCookie,
+  buildSessionCookie,
   errorResponse,
-  extractBearerToken,
+  extractAuthCredential,
   getClientIp,
   handleOptions,
+  isTrustedOrigin,
   jsonResponse,
   readJsonBody,
 } from './http.ts';
@@ -219,15 +224,21 @@ async function writeAuditLog(
     .run();
 }
 
+interface AuthenticatedContext {
+  row: SessionJoinedRow;
+  token: string;
+  mode: 'bearer' | 'cookie';
+}
+
 async function authenticateRequest(
   request: Request,
   env: Env,
   nowMs: number
-): Promise<SessionJoinedRow | null> {
-  const rawToken = extractBearerToken(request);
-  if (!rawToken) return null;
+): Promise<AuthenticatedContext | null> {
+  const credential = extractAuthCredential(request);
+  if (!credential || credential.kind === 'invalid') return null;
 
-  const tokenHash = await sha256Hex(rawToken);
+  const tokenHash = await sha256Hex(credential.token);
   const row = await env.DB.prepare(
     `SELECT
        s.id AS session_id,
@@ -259,8 +270,57 @@ async function authenticateRequest(
   if (!row) return null;
   if (row.session_revoked_at !== null) return null;
   if (Date.parse(row.session_expires_at) <= nowMs) return null;
+  // Never allow browser cookies to authenticate an Android-issued session row.
+  if (credential.kind === 'cookie' && row.session_client !== 'web') return null;
 
-  return row;
+  return { row, token: credential.token, mode: credential.kind };
+}
+
+/**
+ * Enforces Origin/Referer allowlisting and session-bound X-CSRF-Token verification
+ * on all cookie-authenticated state-changing requests.
+ * Bearer-authenticated Android requests are exempt.
+ */
+async function requireCsrf(
+  request: Request,
+  env: Env,
+  auth: AuthenticatedContext
+): Promise<Response | null> {
+  if (auth.mode !== 'cookie') return null;
+
+  if (!isTrustedOrigin(request, env)) {
+    return errorResponse(
+      request,
+      env,
+      403,
+      'CSRF_ORIGIN_REJECTED',
+      'Cross-origin request rejected.'
+    );
+  }
+
+  const provided = request.headers.get('X-CSRF-Token')?.trim() || '';
+  if (!provided || provided.length > 128) {
+    return errorResponse(
+      request,
+      env,
+      403,
+      'CSRF_TOKEN_INVALID',
+      'Valid CSRF token is required.'
+    );
+  }
+
+  const expected = await deriveCsrfToken(auth.token, auth.row.session_id);
+  if (!constantTimeStringEqual(provided, expected)) {
+    return errorResponse(
+      request,
+      env,
+      403,
+      'CSRF_TOKEN_INVALID',
+      'Valid CSRF token is required.'
+    );
+  }
+
+  return null;
 }
 
 function summarizeUserAgent(userAgent: string, client: 'android' | 'web'): string {
@@ -483,6 +543,10 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
         );
       }
 
+      if (request.headers.get('Origin') && !isTrustedOrigin(request, env)) {
+        return errorResponse(request, env, 403, 'CSRF_ORIGIN_REJECTED', 'Cross-origin request rejected.');
+      }
+
       const parsed = await readJsonBody(request);
       if (!parsed.ok) {
         return errorResponse(request, env, parsed.status, parsed.code, parsed.message);
@@ -548,7 +612,9 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
         return errorResponse(request, env, 401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
       }
 
-      const sessionClient: 'android' | 'web' = client === 'android' ? 'android' : 'web';
+      const clientHeader = request.headers.get('X-NexaControl-Client')?.trim().toLowerCase();
+      const sessionClient: 'android' | 'web' =
+        client === 'android' || clientHeader === 'android' ? 'android' : 'web';
       const user = toAuthUser(userRow);
       const label = deriveDeviceLabel(deviceLabel, sessionClient, userAgent);
       const session = await createSession(env, user, sessionClient, label, userAgent, ipMasked, nowMs);
@@ -564,53 +630,115 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
         nowIso
       );
 
-      return jsonResponse(request, env, session, 200);
+      if (sessionClient === 'android') {
+        // Preserve existing Android Bearer token response contract without setting cookies.
+        return jsonResponse(request, env, session, 200);
+      }
+
+      // Browser login: issue HttpOnly cookie and return session metadata + CSRF token (no raw session token).
+      const csrfToken = await deriveCsrfToken(session.token, session.sessionId);
+      const webResponse: AuthSession = {
+        user: session.user,
+        tokenType: 'Cookie',
+        sessionId: session.sessionId,
+        issuedAt: session.issuedAt,
+        expiresAt: session.expiresAt,
+        csrfToken,
+      };
+      return jsonResponse(request, env, webResponse, 200, {
+        'Set-Cookie': buildSessionCookie(session.token, session.expiresAt, request, env),
+      });
     }
 
-    // GET /api/auth/me (validate active Bearer session, return current user only)
+    // GET /api/auth/me (supports both Android Bearer tokens and browser HttpOnly cookies)
     if (request.method === 'GET' && pathname === AUTH_POLICY.endpoints.me) {
+      const credential = extractAuthCredential(request);
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        const clearCookieHeaders: Record<string, string> =
+          credential && (credential.kind === 'cookie' || credential.kind === 'invalid')
+            ? { 'Set-Cookie': buildClearSessionCookie(request, env) }
+            : {};
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.', clearCookieHeaders);
       }
 
       await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ? AND user_id = ?')
-        .bind(nowIso, auth.session_id, auth.session_user_id)
+        .bind(nowIso, auth.row.session_id, auth.row.session_user_id)
         .run();
 
       const responseSession: AuthSession = {
-        user: toAuthUser(auth),
-        tokenType: 'Bearer',
-        sessionId: auth.session_id,
-        issuedAt: auth.session_created_at,
-        expiresAt: auth.session_expires_at,
+        user: toAuthUser(auth.row),
+        tokenType: auth.mode === 'cookie' ? 'Cookie' : 'Bearer',
+        sessionId: auth.row.session_id,
+        issuedAt: auth.row.session_created_at,
+        expiresAt: auth.row.session_expires_at,
+        ...(auth.mode === 'cookie'
+          ? { csrfToken: await deriveCsrfToken(auth.token, auth.row.session_id) }
+          : {}),
       };
       return jsonResponse(request, env, responseSession, 200);
     }
 
-    // POST /api/auth/logout (revoke current session)
+    // POST /api/auth/logout (Android Bearer keeps 401 on invalid token; web clears cookie even if expired/invalid)
     if (request.method === 'POST' && pathname === AUTH_POLICY.endpoints.logout) {
-      const auth = await authenticateRequest(request, env, nowMs);
-      if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+      const credential = extractAuthCredential(request);
+      const isAndroidBearer =
+        credential?.kind === 'bearer' ||
+        request.headers.get('X-NexaControl-Client')?.trim().toLowerCase() === 'android';
+
+      if (isAndroidBearer) {
+        const auth = await authenticateRequest(request, env, nowMs);
+        if (!auth || auth.mode !== 'bearer') {
+          return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        }
+
+        await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?')
+          .bind(nowIso, auth.row.session_id, auth.row.session_user_id)
+          .run();
+
+        await writeAuditLog(
+          env,
+          auth.row.session_user_id,
+          'account',
+          'info',
+          'accountSignOut',
+          `Signed out from ${auth.row.session_client} session`,
+          auth.row.full_name,
+          nowIso
+        );
+
+        return jsonResponse(request, env, { ok: true }, 200);
       }
 
-      await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?')
-        .bind(nowIso, auth.session_id, auth.session_user_id)
-        .run();
+      // Browser cookie logout: always enforce Origin/Referer check to prevent logout CSRF.
+      if (!isTrustedOrigin(request, env)) {
+        return errorResponse(request, env, 403, 'CSRF_ORIGIN_REJECTED', 'Cross-origin request rejected.');
+      }
 
-      await writeAuditLog(
-        env,
-        auth.session_user_id,
-        'account',
-        'info',
-        'accountSignOut',
-        `Signed out from ${auth.session_client} session`,
-        auth.full_name,
-        nowIso
-      );
+      const auth = await authenticateRequest(request, env, nowMs);
+      if (auth) {
+        const csrfError = await requireCsrf(request, env, auth);
+        if (csrfError) return csrfError;
 
-      return jsonResponse(request, env, { ok: true }, 200);
+        await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?')
+          .bind(nowIso, auth.row.session_id, auth.row.session_user_id)
+          .run();
+
+        await writeAuditLog(
+          env,
+          auth.row.session_user_id,
+          'account',
+          'info',
+          'accountSignOut',
+          `Signed out from ${auth.row.session_client} session`,
+          auth.row.full_name,
+          nowIso
+        );
+      }
+
+      return jsonResponse(request, env, { ok: true }, 200, {
+        'Set-Cookie': buildClearSessionCookie(request, env),
+      });
     }
 
     // POST /api/auth/forgot-password (generic response; never leaks account existence or token)
@@ -792,8 +920,10 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
     if (request.method === 'PATCH' && pathname === AUTH_POLICY.endpoints.profile) {
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.');
       }
+      const csrfError = await requireCsrf(request, env, auth);
+      if (csrfError) return csrfError;
 
       const parsed = await readJsonBody(request);
       if (!parsed.ok) {
@@ -801,7 +931,7 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
       }
 
       const nextName =
-        typeof parsed.body.fullName === 'string' ? parsed.body.fullName.trim() : auth.full_name;
+        typeof parsed.body.fullName === 'string' ? parsed.body.fullName.trim() : auth.row.full_name;
       if (nextName.length < 2 || nextName.length > 120) {
         return errorResponse(request, env, 400, 'INVALID_FULL_NAME', 'Full name must be between 2 and 120 characters.');
       }
@@ -809,38 +939,41 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
       const nextOrg =
         typeof parsed.body.organizationName === 'string' && parsed.body.organizationName.trim().length > 0
           ? parsed.body.organizationName.trim().slice(0, 120)
-          : auth.organization_name;
+          : auth.row.organization_name;
       const nextTwoFactor =
         typeof parsed.body.twoFactorEnabled === 'boolean'
           ? parsed.body.twoFactorEnabled
             ? 1
             : 0
-          : auth.two_factor_enabled;
+          : auth.row.two_factor_enabled;
 
       await env.DB.prepare(
         `UPDATE users
          SET full_name = ?, organization_name = ?, two_factor_enabled = ?, updated_at = ?
          WHERE id = ?`
       )
-        .bind(nextName, nextOrg, nextTwoFactor, nowIso, auth.session_user_id)
+        .bind(nextName, nextOrg, nextTwoFactor, nowIso, auth.row.session_user_id)
         .run();
 
       const updatedSession: AuthSession = {
         user: {
-          id: auth.id,
+          id: auth.row.id,
           fullName: nextName,
-          email: auth.email,
-          registeredVia: auth.registered_via,
-          role: auth.role,
+          email: auth.row.email,
+          registeredVia: auth.row.registered_via,
+          role: auth.row.role,
           organizationName: nextOrg,
-          createdAt: auth.created_at,
+          createdAt: auth.row.created_at,
           twoFactorEnabled: nextTwoFactor === 1,
           isDemo: false,
         },
-        tokenType: 'Bearer',
-        sessionId: auth.session_id,
-        issuedAt: auth.session_created_at,
-        expiresAt: auth.session_expires_at,
+        tokenType: auth.mode === 'cookie' ? 'Cookie' : 'Bearer',
+        sessionId: auth.row.session_id,
+        issuedAt: auth.row.session_created_at,
+        expiresAt: auth.row.session_expires_at,
+        ...(auth.mode === 'cookie'
+          ? { csrfToken: await deriveCsrfToken(auth.token, auth.row.session_id) }
+          : {}),
       };
       return jsonResponse(request, env, updatedSession, 200);
     }
@@ -849,8 +982,10 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
     if (request.method === 'POST' && pathname === AUTH_POLICY.endpoints.password) {
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.');
       }
+      const csrfError = await requireCsrf(request, env, auth);
+      if (csrfError) return csrfError;
 
       const parsed = await readJsonBody(request);
       if (!parsed.ok) {
@@ -874,7 +1009,7 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
       const userRow = await env.DB.prepare(
         'SELECT password_hash, password_salt, password_iterations FROM users WHERE id = ?'
       )
-        .bind(auth.session_user_id)
+        .bind(auth.row.session_user_id)
         .first<{ password_hash: string; password_salt: string; password_iterations: number }>();
 
       if (!userRow) {
@@ -897,20 +1032,20 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
           `UPDATE users
            SET password_hash = ?, password_salt = ?, password_iterations = ?, updated_at = ?
            WHERE id = ?`
-        ).bind(hashed.hash, hashed.salt, hashed.iterations, nowIso, auth.session_user_id),
+        ).bind(hashed.hash, hashed.salt, hashed.iterations, nowIso, auth.row.session_user_id),
         env.DB.prepare(
           'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL'
-        ).bind(nowIso, auth.session_user_id, auth.session_id),
+        ).bind(nowIso, auth.row.session_user_id, auth.row.session_id),
       ]);
 
       await writeAuditLog(
         env,
-        auth.session_user_id,
+        auth.row.session_user_id,
         'security',
         'warning',
         'passwordChanged',
         'Password updated and other active sessions revoked',
-        auth.full_name,
+        auth.row.full_name,
         nowIso
       );
 
@@ -921,10 +1056,10 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
     if (request.method === 'GET' && pathname === AUTH_POLICY.endpoints.sessions) {
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.');
       }
 
-      const sessions = await listActiveSessions(env, auth.session_user_id, auth.session_id, nowIso);
+      const sessions = await listActiveSessions(env, auth.row.session_user_id, auth.row.session_id, nowIso);
       return jsonResponse(request, env, sessions, 200);
     }
 
@@ -932,8 +1067,10 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
     if (request.method === 'DELETE' && pathname.startsWith(`${AUTH_POLICY.endpoints.sessions}/`)) {
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.');
       }
+      const csrfError = await requireCsrf(request, env, auth);
+      if (csrfError) return csrfError;
 
       const targetSessionId = pathname.slice(AUTH_POLICY.endpoints.sessions.length + 1);
       if (!/^[A-Za-z0-9_-]{4,128}$/.test(targetSessionId)) {
@@ -943,14 +1080,14 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
       const result = await env.DB.prepare(
         'UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL'
       )
-        .bind(nowIso, targetSessionId, auth.session_user_id)
+        .bind(nowIso, targetSessionId, auth.row.session_user_id)
         .run();
 
       if ((result.meta?.changes ?? 0) === 0) {
         return errorResponse(request, env, 404, 'SESSION_NOT_FOUND', 'Active session not found.');
       }
 
-      const sessions = await listActiveSessions(env, auth.session_user_id, auth.session_id, nowIso);
+      const sessions = await listActiveSessions(env, auth.row.session_user_id, auth.row.session_id, nowIso);
       return jsonResponse(request, env, sessions, 200);
     }
 
@@ -958,11 +1095,19 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
     if (request.method === 'DELETE' && pathname === '/api/account') {
       const auth = await authenticateRequest(request, env, nowMs);
       if (!auth) {
-        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session token is required.');
+        return errorResponse(request, env, 401, 'UNAUTHORIZED', 'Valid session is required.');
       }
+      const csrfError = await requireCsrf(request, env, auth);
+      if (csrfError) return csrfError;
 
-      await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(auth.session_user_id).run();
-      return jsonResponse(request, env, { deleted: true }, 200);
+      await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(auth.row.session_user_id).run();
+      return jsonResponse(
+        request,
+        env,
+        { deleted: true },
+        200,
+        auth.mode === 'cookie' ? { 'Set-Cookie': buildClearSessionCookie(request, env) } : {}
+      );
     }
 
     return errorResponse(request, env, 404, 'NOT_FOUND', 'API endpoint not found.');
