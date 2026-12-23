@@ -74,17 +74,21 @@ export function SettingsPage() {
       return;
     }
     setSavingPw(true);
-    await authService.changePassword(currentPassword, newPassword);
+    const pwRes = await authService.changePassword(currentPassword, newPassword);
     setSavingPw(false);
+    if (!pwRes.ok) {
+      if (pwRes.error?.code === 'WEAK_PASSWORD') {
+        setPwError(t.auth.errors.weakPassword);
+      } else if (pwRes.error?.code === 'INVALID_CREDENTIALS') {
+        setPwError(t.auth.errors.invalidCurrentPassword);
+      } else {
+        setPwError(t.auth.errors.apiUnavailable);
+      }
+      return;
+    }
     setCurrentPassword('');
     setNewPassword('');
     setConfirmNewPassword('');
-    deviceService.logAccountEvent(
-      'passwordChanged',
-      'Password update form validated (backend pending)',
-      'account',
-      user?.fullName || 'Workspace Owner'
-    );
     showToast(t.settings.passwordUpdated, 'success');
   };
 
@@ -93,7 +97,11 @@ export function SettingsPage() {
       setDeleteError(t.settings.deleteConfirmMismatch);
       return;
     }
-    await deleteAccount();
+    const deleted = await deleteAccount();
+    if (!deleted) {
+      setDeleteError(t.auth.errors.apiUnavailable);
+      return;
+    }
     showToast(t.settings.accountDeletedToast, 'info');
     navigate('/');
   };

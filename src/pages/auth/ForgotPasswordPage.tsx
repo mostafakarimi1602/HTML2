@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2 } from 'lucide-react';
 import { AuthLayout } from '../../layouts/AuthLayout';
+import { isGmailAddress } from '../../config/authPolicy';
 import { useLanguage } from '../../hooks/useLanguage';
 import { authService } from '../../services/authService';
 import { Input } from '../../components/ui/Input';
@@ -17,14 +18,26 @@ export function ForgotPasswordPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      setError(t.auth.errors.invalidEmail);
+    if (!isGmailAddress(email)) {
+      setError(t.auth.errors.gmailOnly);
       return;
     }
     setLoading(true);
-    await authService.requestPasswordReset(email);
+    const res = await authService.requestPasswordReset(email);
     setLoading(false);
-    setSent(true);
+    if (res.ok) {
+      setSent(true);
+    } else if (res.error?.code === 'RATE_LIMITED') {
+      setError(t.auth.errors.rateLimited);
+    } else if (
+      res.error?.code === 'API_UNAVAILABLE' ||
+      res.error?.code === 'NETWORK_ERROR' ||
+      res.error?.code === 'DATABASE_NOT_CONFIGURED'
+    ) {
+      setError(t.auth.errors.apiUnavailable);
+    } else {
+      setError(t.auth.errors.gmailOnly);
+    }
   };
 
   return (

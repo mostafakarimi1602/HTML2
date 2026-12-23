@@ -1,49 +1,19 @@
-import { useState, type FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Eye, EyeOff } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Smartphone } from 'lucide-react';
 import { AuthLayout } from '../../layouts/AuthLayout';
 import { useLanguage } from '../../hooks/useLanguage';
-import { useAuth } from '../../hooks/useAuth';
-import { Input } from '../../components/ui/Input';
 import { Button } from '../../components/ui/Button';
 
 export function RegisterPage() {
   const { t } = useLanguage();
-  const { register } = useAuth();
-  const navigate = useNavigate();
-
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [acceptTerms, setAcceptTerms] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(false);
-
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const errs: Record<string, string> = {};
-    if (fullName.trim().length < 2) errs.fullName = t.auth.errors.requiredName;
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) errs.email = t.auth.errors.invalidEmail;
-    if (password.length < 8 || !/\d/.test(password)) errs.password = t.auth.errors.weakPassword;
-    if (password !== confirmPassword) errs.confirmPassword = t.auth.errors.passwordMismatch;
-    if (!acceptTerms) errs.terms = t.auth.errors.termsRequired;
-
-    setErrors(errs);
-    if (Object.keys(errs).length > 0) return;
-
-    setLoading(true);
-    const ok = await register(fullName, email, password);
-    setLoading(false);
-    if (ok) {
-      navigate('/verify-email');
-    }
-  };
 
   return (
     <AuthLayout>
       <div className="space-y-6">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400">
+          <Smartphone className="h-5 w-5" aria-hidden="true" />
+        </div>
+
         <div className="space-y-2">
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
             {t.auth.registerTitle}
@@ -53,97 +23,31 @@ export function RegisterPage() {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-          <Input
-            label={t.auth.fullName}
-            name="fullName"
-            autoComplete="name"
-            value={fullName}
-            onChange={(e) => setFullName(e.target.value)}
-            placeholder={t.auth.fullNamePlaceholder}
-            error={errors.fullName}
-          />
-
-          <Input
-            label={t.auth.email}
-            type="email"
-            name="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder={t.auth.emailPlaceholder}
-            error={errors.email}
-          />
-
-          <Input
-            label={t.auth.password}
-            type={showPassword ? 'text' : 'password'}
-            name="password"
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={t.auth.passwordPlaceholder}
-            error={errors.password}
-            trailingAction={
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-              >
-                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            }
-          />
-
-          <Input
-            label={t.auth.confirmPassword}
-            type={showPassword ? 'text' : 'password'}
-            name="confirmPassword"
-            autoComplete="new-password"
-            value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
-            placeholder={t.auth.confirmPasswordPlaceholder}
-            error={errors.confirmPassword}
-          />
-
-          <div className="space-y-1">
-            <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer leading-relaxed">
-              <input
-                type="checkbox"
-                checked={acceptTerms}
-                onChange={(e) => setAcceptTerms(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-600"
-              />
-              <span>
-                {t.auth.acceptTermsPrefix}{' '}
-                <Link to="/#security" className="text-blue-600 dark:text-blue-400 hover:underline">
-                  {t.auth.termsLink}
-                </Link>{' '}
-                {t.auth.andText}{' '}
-                <Link to="/#security" className="text-blue-600 dark:text-blue-400 hover:underline">
-                  {t.auth.privacyLink}
-                </Link>
-              </span>
-            </label>
-            {errors.terms && (
-              <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
-                {errors.terms}
-              </p>
-            )}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              {t.auth.androidOnlyNoticeTitle}
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              {t.auth.androidOnlyNoticeDesc}
+            </p>
           </div>
 
-          <Button type="submit" fullWidth loading={loading} className="mt-2">
-            {t.auth.registerButton}
-          </Button>
-        </form>
+          <ol className="list-decimal list-inside space-y-2 border-t border-slate-200 dark:border-slate-800 pt-4 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+            <li>{t.auth.androidOnlyStep1}</li>
+            <li>{t.auth.androidOnlyStep2}</li>
+            <li>{t.auth.androidOnlyStep3}</li>
+          </ol>
+        </div>
 
-        <p className="text-sm text-slate-600 dark:text-slate-400 text-center">
-          {t.auth.haveAccount}{' '}
-          <Link to="/login" className="font-medium text-blue-600 dark:text-blue-400 hover:underline">
-            {t.nav.login}
+        <div className="space-y-3">
+          <Link to="/login" className="block">
+            <Button fullWidth>{t.auth.backToLogin}</Button>
           </Link>
-        </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 text-center">
+            {t.auth.haveAccount}
+          </p>
+        </div>
       </div>
     </AuthLayout>
   );

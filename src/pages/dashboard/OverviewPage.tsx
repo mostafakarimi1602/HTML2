@@ -268,9 +268,9 @@ export function OverviewPage() {
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {user?.email} ·{' '}
-                  {user?.emailVerified
-                    ? t.dashboard.emailVerifiedLabel
-                    : t.dashboard.emailUnverifiedLabel}
+                  {user?.registeredVia === 'demo'
+                    ? t.dashboard.demoAccountLabel
+                    : t.dashboard.androidAccountLabel}
                 </p>
               </div>
               <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-1.5">

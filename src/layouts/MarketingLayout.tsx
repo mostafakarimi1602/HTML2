@@ -47,17 +47,9 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
                 <Button size="sm">{t.nav.openDashboard}</Button>
               </Link>
             ) : (
-              <>
-                <Link
-                  to="/login"
-                  className="px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap shrink-0 transition-colors"
-                >
-                  {t.nav.login}
-                </Link>
-                <Link to="/register">
-                  <Button size="sm">{t.nav.signup}</Button>
-                </Link>
-              </>
+              <Link to="/login">
+                <Button size="sm">{t.nav.login}</Button>
+              </Link>
             )}
           </div>
 
@@ -95,16 +87,9 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
                   <Button fullWidth>{t.nav.openDashboard}</Button>
                 </Link>
               ) : (
-                <>
-                  <Link to="/login" onClick={() => setMobileOpen(false)}>
-                    <Button variant="outline" fullWidth>
-                      {t.nav.login}
-                    </Button>
-                  </Link>
-                  <Link to="/register" onClick={() => setMobileOpen(false)}>
-                    <Button fullWidth>{t.nav.signup}</Button>
-                  </Link>
-                </>
+                <Link to="/login" onClick={() => setMobileOpen(false)}>
+                  <Button fullWidth>{t.nav.login}</Button>
+                </Link>
               )}
             </div>
           </div>

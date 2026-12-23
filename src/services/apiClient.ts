@@ -8,9 +8,8 @@ interface RequestOptions {
 }
 
 /**
- * HTTP client prepared for future Cloudflare Workers REST endpoints.
- * When VITE_USE_MOCK_ADAPTER is false and VITE_API_BASE_URL is configured,
- * service modules route requests through this client.
+ * HTTP client for NexaControl Cloudflare Workers REST endpoints.
+ * When VITE_API_BASE_URL is empty, requests target the same origin (`/api/*`).
  */
 export async function apiRequest<T>(
   path: string,
@@ -18,44 +17,51 @@ export async function apiRequest<T>(
 ): Promise<ApiResult<T>> {
   const baseUrl = APP_CONFIG.apiBaseUrl.replace(/\/+$/, '');
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-
-  if (!baseUrl) {
-    return {
-      ok: false,
-      source: 'api',
-      error: {
-        code: 'API_NOT_CONFIGURED',
-        message: 'VITE_API_BASE_URL is not configured yet.',
-      },
-    };
-  }
+  const url = `${baseUrl}${normalizedPath}`;
 
   try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
+    const headers: Record<string, string> = {};
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
     if (options.token) {
       headers.Authorization = `Bearer ${options.token}`;
     }
 
-    const response = await fetch(`${baseUrl}${normalizedPath}`, {
+    const response = await fetch(url, {
       method: options.method || 'GET',
       headers,
-      body: options.body ? JSON.stringify(options.body) : undefined,
-      credentials: 'include',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      credentials: 'omit',
+      cache: 'no-store',
     });
 
-    const payload = (await response.json().catch(() => null)) as
-      | (T & { error?: { code?: string; message?: string } })
-      | null;
+    const contentType = response.headers.get('content-type') || '';
+    const isJson = contentType.toLowerCase().includes('application/json');
+    const payload = isJson
+      ? ((await response.json().catch(() => null)) as
+          | (T & { error?: { code?: string; message?: string } })
+          | null)
+      : null;
 
     if (!response.ok) {
       return {
         ok: false,
         source: 'api',
         error: {
-          code: payload?.error?.code || `HTTP_${response.status}`,
+          code: payload?.error?.code || (response.status >= 500 ? 'API_UNAVAILABLE' : `HTTP_${response.status}`),
           message: payload?.error?.message || response.statusText || 'Request failed',
+        },
+      };
+    }
+
+    if (!isJson || payload === null) {
+      return {
+        ok: false,
+        source: 'api',
+        error: {
+          code: 'API_UNAVAILABLE',
+          message: 'Authentication backend returned an unexpected response.',
         },
       };
     }
@@ -77,6 +83,10 @@ export async function apiRequest<T>(
   }
 }
 
+/**
+ * Used only by non-auth preview modules (devices/billing) until their
+ * dedicated backend endpoints are added. Authentication never uses mock mode.
+ */
 export function shouldUseMockAdapter(): boolean {
   return APP_CONFIG.useMockAdapter || !APP_CONFIG.apiBaseUrl;
 }

@@ -1,78 +1,44 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import { authService } from '../services/authService';
-import { deviceService } from '../services/deviceService';
 import type { AuthSession, AuthUser } from '../types';
 
 interface AuthContextValue {
   session: AuthSession | null;
   user: AuthUser | null;
   isAuthenticated: boolean;
-  login: (email: string, password: string) => Promise<boolean>;
-  register: (fullName: string, email: string, password: string) => Promise<boolean>;
-  loginDemo: () => Promise<void>;
-  verifyEmail: (code: string) => Promise<boolean>;
+  login: (email: string, password: string) => Promise<{ ok: boolean; errorCode?: string }>;
+  refreshSession: () => Promise<boolean>;
   updateProfile: (patch: {
     fullName: string;
     organizationName: string;
     twoFactorEnabled?: boolean;
   }) => Promise<boolean>;
   logout: () => Promise<void>;
-  deleteAccount: () => Promise<void>;
+  deleteAccount: () => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [session, setSession] = useState<AuthSession | null>(() => authService.getStoredSession());
+  const [session, setSession] = useState<AuthSession | null>(() => authService.getSession());
 
   const login = async (email: string, password: string) => {
     const res = await authService.login(email, password);
     if (res.ok && res.data) {
       setSession(res.data);
-      deviceService.logAccountEvent(
-        'accountSignIn',
-        `Signed in as ${res.data.user.email}`,
-        'account',
-        res.data.user.fullName
-      );
-      return true;
+      return { ok: true };
     }
-    return false;
+    return { ok: false, errorCode: res.error?.code };
   };
 
-  const register = async (fullName: string, email: string, password: string) => {
-    const res = await authService.register({ fullName, email, password });
-    if (res.ok && res.data) {
-      setSession(res.data);
-      deviceService.logAccountEvent(
-        'accountSignIn',
-        `Workspace created for ${res.data.user.email}`,
-        'account',
-        res.data.user.fullName
-      );
-      return true;
-    }
-    return false;
-  };
-
-  const loginDemo = async () => {
-    const res = await authService.loginDemo();
-    if (res.ok && res.data) {
-      setSession(res.data);
-      deviceService.logAccountEvent(
-        'accountSignIn',
-        'Demo preview workspace opened',
-        'account',
-        res.data.user.fullName
-      );
-    }
-  };
-
-  const verifyEmail = async (code: string) => {
-    const res = await authService.verifyEmail(code);
+  const refreshSession = async () => {
+    const res = await authService.getMe();
     if (res.ok && res.data) {
       setSession(res.data);
       return true;
+    }
+    if (res.error?.code === 'UNAUTHORIZED') {
+      setSession(null);
     }
     return false;
   };
@@ -96,8 +62,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const deleteAccount = async () => {
-    await authService.deleteAccount();
-    setSession(null);
+    const res = await authService.deleteAccount();
+    if (res.ok) {
+      setSession(null);
+      return true;
+    }
+    return false;
   };
 
   return (
@@ -105,11 +75,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         session,
         user: session?.user ?? null,
-        isAuthenticated: Boolean(session?.user),
+        isAuthenticated: Boolean(session?.user && authService.getToken()),
         login,
-        register,
-        loginDemo,
-        verifyEmail,
+        refreshSession,
         updateProfile,
         logout,
         deleteAccount,

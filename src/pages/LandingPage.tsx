@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,7 +14,6 @@ import {
 import { MarketingLayout } from '../layouts/MarketingLayout';
 import { APP_CONFIG } from '../config/app';
 import { useLanguage } from '../hooks/useLanguage';
-import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { billingService } from '../services/billingService';
 import { formatCurrencyUsd } from '../translations';
@@ -26,9 +25,7 @@ import type { BillingCycle } from '../types';
 
 export function LandingPage() {
   const { t, language, isRtl } = useLanguage();
-  const { loginDemo } = useAuth();
   const { showToast } = useToast();
-  const navigate = useNavigate();
 
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -43,11 +40,6 @@ export function LandingPage() {
 
   const ArrowIcon = isRtl ? ArrowLeft : ArrowRight;
   const plans = billingService.getPlans();
-
-  const handleOpenDemo = async () => {
-    await loginDemo();
-    navigate('/dashboard');
-  };
 
   const handleContactSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -132,15 +124,17 @@ export function LandingPage() {
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-1">
-                <Link to="/register">
+                <Link to="/login">
                   <Button size="lg">
                     <span>{t.landing.heroPrimaryCta}</span>
                     <ArrowIcon className="h-4 w-4 shrink-0" />
                   </Button>
                 </Link>
-                <Button size="lg" variant="outline" onClick={handleOpenDemo}>
-                  {t.landing.heroPreviewLink}
-                </Button>
+                <Link to="/register">
+                  <Button size="lg" variant="outline">
+                    {t.landing.heroPreviewLink}
+                  </Button>
+                </Link>
               </div>
 
               <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
@@ -313,7 +307,7 @@ export function LandingPage() {
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                     {t.meta.demoBanner}
                   </p>
-                  <Link to="/register" className="inline-block pt-1">
+                  <Link to="/login" className="inline-block pt-1">
                     <Button size="sm">{t.landing.heroPrimaryCta}</Button>
                   </Link>
                 </div>
@@ -419,7 +413,7 @@ export function LandingPage() {
                   </div>
 
                   <div className="pt-8">
-                    <Link to="/register">
+                    <Link to="/login">
                       <Button
                         fullWidth
                         variant={plan.highlighted ? 'primary' : 'outline'}

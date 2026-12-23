@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Eye, EyeOff } from 'lucide-react';
+import { Eye, EyeOff, Smartphone } from 'lucide-react';
 import { AuthLayout } from '../../layouts/AuthLayout';
+import { isGmailAddress } from '../../config/authPolicy';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useAuth } from '../../hooks/useAuth';
 import { Input } from '../../components/ui/Input';
@@ -9,38 +10,40 @@ import { Button } from '../../components/ui/Button';
 
 export function LoginPage() {
   const { t } = useLanguage();
-  const { login, loginDemo } = useAuth();
+  const { login } = useAuth();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || password.length < 6) {
+    if (!isGmailAddress(email)) {
+      setError(t.auth.errors.gmailOnly);
+      return;
+    }
+    if (password.length < 1) {
       setError(t.auth.errors.invalidCredentials);
       return;
     }
     setLoading(true);
-    const ok = await login(email, password);
+    const result = await login(email, password);
     setLoading(false);
-    if (ok) {
+    if (result.ok) {
       navigate('/dashboard');
+    } else if (result.errorCode === 'GMAIL_ONLY') {
+      setError(t.auth.errors.gmailOnly);
+    } else if (result.errorCode === 'RATE_LIMITED') {
+      setError(t.auth.errors.rateLimited);
+    } else if (result.errorCode === 'API_UNAVAILABLE' || result.errorCode === 'NETWORK_ERROR' || result.errorCode === 'DATABASE_NOT_CONFIGURED') {
+      setError(t.auth.errors.apiUnavailable);
     } else {
       setError(t.auth.errors.invalidCredentials);
     }
-  };
-
-  const handleDemo = async () => {
-    setLoading(true);
-    await loginDemo();
-    setLoading(false);
-    navigate('/dashboard');
   };
 
   return (
@@ -86,16 +89,7 @@ export function LoginPage() {
             }
           />
 
-          <div className="flex items-center justify-between gap-4 text-xs">
-            <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rememberMe}
-                onChange={(e) => setRememberMe(e.target.checked)}
-                className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-600"
-              />
-              <span>{t.auth.rememberMe}</span>
-            </label>
+          <div className="flex items-center justify-end text-xs">
             <Link
               to="/forgot-password"
               className="font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
@@ -110,22 +104,17 @@ export function LoginPage() {
             </p>
           )}
 
-          <div className="space-y-2.5 pt-2">
+          <div className="pt-2">
             <Button type="submit" fullWidth loading={loading}>
               {t.auth.loginButton}
-            </Button>
-            <Button type="button" variant="outline" fullWidth onClick={handleDemo} disabled={loading}>
-              {t.auth.demoSignInButton}
             </Button>
           </div>
         </form>
 
-        <p className="text-sm text-slate-600 dark:text-slate-400 text-center">
-          {t.auth.noAccount}{' '}
-          <Link to="/register" className="font-medium text-blue-600 dark:text-blue-400 hover:underline">
-            {t.nav.signup}
-          </Link>
-        </p>
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+          <Smartphone className="h-4 w-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+          <p>{t.auth.loginGmailOnlyNote}</p>
+        </div>
       </div>
     </AuthLayout>
   );

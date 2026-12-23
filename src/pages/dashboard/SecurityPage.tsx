@@ -42,12 +42,16 @@ export function SecurityPage() {
   const handleToggle2FA = async () => {
     if (!user) return;
     const next = !user.twoFactorEnabled;
-    await updateProfile({
+    const ok = await updateProfile({
       fullName: user.fullName,
       organizationName: user.organizationName,
       twoFactorEnabled: next,
     });
-    showToast(next ? t.security.twoFactorToggleOn : t.security.twoFactorToggleOff, 'success');
+    if (ok) {
+      showToast(next ? t.security.twoFactorToggleOn : t.security.twoFactorToggleOff, 'success');
+    } else {
+      showToast(t.auth.errors.apiUnavailable, 'error');
+    }
   };
 
   const posture = [

@@ -66,7 +66,7 @@ export interface AuthUser {
   id: string;
   fullName: string;
   email: string;
-  emailVerified: boolean;
+  registeredVia: 'android' | 'demo';
   role: 'owner' | 'admin';
   organizationName: string;
   createdAt: string;
@@ -76,6 +76,7 @@ export interface AuthUser {
 
 export interface AuthSession {
   user: AuthUser;
+  token?: string;
   tokenType: 'Bearer';
   sessionId: string;
   issuedAt: string;
