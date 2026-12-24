@@ -8,7 +8,57 @@ import type {
 } from '../src/types/index.ts';
 import { type AuditCategory } from './auth.ts';
 import { generateId } from './crypto.ts';
-import type { Env } from './env.ts';
+import type { D1Database, D1PreparedStatement, Env } from './env.ts';
+
+export const BATCH_ASSERT_ABORT_MARKER = '__batch_assert_abort__';
+
+/**
+ * Builds a D1/SQLite transaction-abort assertion statement for env.DB.batch().
+ * When failureConditionSql evaluates to FALSE, 0 rows are inserted (no-op).
+ * When failureConditionSql evaluates to TRUE, it violates users.role and
+ * users.registered_via CHECK constraints (even if PRAGMA foreign_keys is OFF,
+ * and independent of any triggers on audit_logs, devices, device_capabilities,
+ * or device_commands), forcing SQLite / D1 to roll back every earlier statement
+ * in the same batch transaction.
+ */
+export function buildBatchRollbackAssertion(
+  db: D1Database,
+  failureConditionSql: string,
+  bindings: unknown[],
+  nowIso: string
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO users (
+         id, full_name, email, password_hash, role, organization_name,
+         created_at, updated_at, registered_via
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE (${failureConditionSql})`
+    )
+    .bind(
+      BATCH_ASSERT_ABORT_MARKER,
+      'batch_assert_abort',
+      `${BATCH_ASSERT_ABORT_MARKER}@invalid.local`,
+      BATCH_ASSERT_ABORT_MARKER,
+      BATCH_ASSERT_ABORT_MARKER,
+      'batch_assert_abort',
+      nowIso,
+      nowIso,
+      BATCH_ASSERT_ABORT_MARKER,
+      ...bindings
+    );
+}
+
+export function isBatchInvariantAbortError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /CHECK constraint failed/i.test(message);
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(message);
+}
 
 export type ModifiableCapabilityKey = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
 
@@ -95,11 +145,6 @@ export function isValidCommandType(value: string): value is DeviceCommandType {
 
 function commandAuditCategory(commandType: DeviceCommandType): AuditCategory {
   return commandType === 'DISCONNECT' ? 'connection' : 'permission';
-}
-
-function isUniqueConstraintError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return /UNIQUE constraint failed/i.test(message);
 }
 
 function parseSafeObject(raw: string | null): Record<string, unknown> | null {
@@ -241,6 +286,20 @@ export async function expireStaleCommands(
         scope.deviceId,
         row.id
       ),
+      buildBatchRollbackAssertion(
+        env.DB,
+        `EXISTS (
+           SELECT 1 FROM device_commands
+           WHERE id = ? AND device_id = ? AND user_id = ? AND status = 'expired'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_logs
+           WHERE user_id = ? AND device_id = ? AND event_key = 'commandExpired'
+             AND instr(detail_text, '(' || ? || ')') > 0
+         )`,
+        [row.id, scope.deviceId, scope.userId, scope.userId, scope.deviceId, row.id],
+        nowIso
+      ),
     ]);
 
     if ((results[0]?.meta?.changes ?? 0) === 1) {
@@ -249,6 +308,108 @@ export async function expireStaleCommands(
   }
 
   return expiredCount;
+}
+
+export async function findActiveCommand(
+  env: Env,
+  input: {
+    userId: string;
+    deviceId: string;
+    commandType: DeviceCommandType;
+    payloadJson: string;
+    nowIso: string;
+  }
+): Promise<DeviceCommandRow | null> {
+  return env.DB.prepare(
+    `SELECT * FROM device_commands
+     WHERE device_id = ? AND user_id = ?
+       AND command_type = ? AND payload_json = ?
+       AND status IN ('pending', 'delivered')
+       AND expires_at > ?
+     ORDER BY created_at DESC, rowid DESC
+     LIMIT 1`
+  )
+    .bind(input.deviceId, input.userId, input.commandType, input.payloadJson, input.nowIso)
+    .first<DeviceCommandRow>();
+}
+
+/**
+ * Builds the conditional INSERT statements for a durable command and its mandatory
+ * `commandQueued` audit log so callers can compose them into a larger atomic
+ * env.DB.batch() transaction alongside capability updates and owner audit events.
+ */
+export function buildCommandEnqueueStatements(
+  env: Env,
+  input: {
+    commandId: string;
+    auditId: string;
+    userId: string;
+    deviceId: string;
+    commandType: DeviceCommandType;
+    payloadJson: string;
+    actor: string;
+    nowIso: string;
+    expiresAt: string;
+  }
+): [D1PreparedStatement, D1PreparedStatement] {
+  return [
+    env.DB.prepare(
+      `INSERT INTO device_commands (
+        id, device_id, user_id, command_type, payload_json, status,
+        created_at, expires_at, delivered_at, acknowledged_at, completed_at,
+        result_json, error_code, attempt_count, updated_at
+      )
+      SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?
+      WHERE EXISTS (
+        SELECT 1 FROM devices
+        WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM device_commands
+        WHERE device_id = ? AND user_id = ?
+          AND command_type = ? AND payload_json = ?
+          AND status IN ('pending', 'delivered')
+          AND expires_at > ?
+      )`
+    ).bind(
+      input.commandId,
+      input.deviceId,
+      input.userId,
+      input.commandType,
+      input.payloadJson,
+      input.nowIso,
+      input.expiresAt,
+      input.nowIso,
+      input.deviceId,
+      input.userId,
+      input.deviceId,
+      input.userId,
+      input.commandType,
+      input.payloadJson,
+      input.nowIso
+    ),
+    env.DB.prepare(
+      `INSERT INTO audit_logs (
+        id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+      )
+      SELECT ?, ?, ?, ?, 'info', 'commandQueued', ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM device_commands
+        WHERE id = ? AND device_id = ? AND user_id = ?
+      )`
+    ).bind(
+      input.auditId,
+      input.userId,
+      input.deviceId,
+      commandAuditCategory(input.commandType),
+      `Queued ${input.commandType} command (${input.commandId})`,
+      input.actor,
+      input.nowIso,
+      input.commandId,
+      input.deviceId,
+      input.userId
+    ),
+  ];
 }
 
 /**
@@ -284,17 +445,13 @@ export async function enqueueDeviceCommand(
   );
 
   const findExistingActive = () =>
-    env.DB.prepare(
-      `SELECT * FROM device_commands
-       WHERE device_id = ? AND user_id = ?
-         AND command_type = ? AND payload_json = ?
-         AND status IN ('pending', 'delivered')
-         AND expires_at > ?
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT 1`
-    )
-      .bind(input.deviceId, input.userId, input.commandType, payloadJson, input.nowIso)
-      .first<DeviceCommandRow>();
+    findActiveCommand(env, {
+      userId: input.userId,
+      deviceId: input.deviceId,
+      commandType: input.commandType,
+      payloadJson,
+      nowIso: input.nowIso,
+    });
 
   const existing = await findExistingActive();
   if (existing) {
@@ -306,62 +463,33 @@ export async function enqueueDeviceCommand(
   const expiresAt = new Date(input.nowMs + COMMAND_TTL_MS).toISOString();
 
   try {
+    const [cmdInsert, auditInsert] = buildCommandEnqueueStatements(env, {
+      commandId,
+      auditId,
+      userId: input.userId,
+      deviceId: input.deviceId,
+      commandType: input.commandType,
+      payloadJson,
+      actor: input.actor,
+      nowIso: input.nowIso,
+      expiresAt,
+    });
+
     const batchResults = await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO device_commands (
-          id, device_id, user_id, command_type, payload_json, status,
-          created_at, expires_at, delivered_at, acknowledged_at, completed_at,
-          result_json, error_code, attempt_count, updated_at
-        )
-        SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?
-        WHERE EXISTS (
-          SELECT 1 FROM devices
-          WHERE id = ? AND user_id = ? AND revoked_at IS NULL
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM device_commands
-          WHERE device_id = ? AND user_id = ?
-            AND command_type = ? AND payload_json = ?
-            AND status IN ('pending', 'delivered')
-            AND expires_at > ?
-        )`
-      ).bind(
-        commandId,
-        input.deviceId,
-        input.userId,
-        input.commandType,
-        payloadJson,
-        input.nowIso,
-        expiresAt,
-        input.nowIso,
-        input.deviceId,
-        input.userId,
-        input.deviceId,
-        input.userId,
-        input.commandType,
-        payloadJson,
+      cmdInsert,
+      auditInsert,
+      buildBatchRollbackAssertion(
+        env.DB,
+        `EXISTS (
+           SELECT 1 FROM device_commands
+           WHERE id = ? AND device_id = ? AND user_id = ?
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_logs
+           WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'commandQueued'
+         )`,
+        [commandId, input.deviceId, input.userId, auditId, input.userId, input.deviceId],
         input.nowIso
-      ),
-      env.DB.prepare(
-        `INSERT INTO audit_logs (
-          id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
-        )
-        SELECT ?, ?, ?, ?, 'info', 'commandQueued', ?, ?, ?
-        WHERE EXISTS (
-          SELECT 1 FROM device_commands
-          WHERE id = ? AND device_id = ? AND user_id = ?
-        )`
-      ).bind(
-        auditId,
-        input.userId,
-        input.deviceId,
-        commandAuditCategory(input.commandType),
-        `Queued ${input.commandType} command (${commandId})`,
-        input.actor,
-        input.nowIso,
-        commandId,
-        input.deviceId,
-        input.userId
       ),
     ]);
 
@@ -503,6 +631,21 @@ export async function deliverPendingCommands(
           device.id,
           row.id
         ),
+        buildBatchRollbackAssertion(
+          env.DB,
+          `EXISTS (
+             SELECT 1 FROM device_commands
+             WHERE id = ? AND device_id = ? AND user_id = ?
+               AND status = 'failed' AND error_code = 'INVALID_COMMAND_STATE'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ? AND device_id = ? AND event_key = 'commandFailed'
+               AND instr(detail_text, '(' || ? || ')') > 0
+           )`,
+          [row.id, device.id, device.userId, device.userId, device.id, row.id],
+          nowIso
+        ),
       ]);
       continue;
     }
@@ -571,10 +714,25 @@ export async function deliverPendingCommands(
         device.id,
         row.id
       ),
+      buildBatchRollbackAssertion(
+        env.DB,
+        `EXISTS (
+           SELECT 1 FROM device_commands
+           WHERE id = ? AND device_id = ? AND user_id = ?
+             AND status = 'delivered' AND attempt_count = 1
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_logs
+           WHERE user_id = ? AND device_id = ? AND event_key = 'commandDelivered'
+             AND instr(detail_text, '(' || ? || ')') > 0
+         )`,
+        [row.id, device.id, device.userId, device.userId, device.id, row.id],
+        nowIso
+      ),
     ]);
 
     let claimOk = false;
-    if ((firstResults[0]?.meta?.changes ?? 0) === 1) {
+    if ((firstResults[0]?.meta?.changes ?? 0) === 1 && (firstResults[1]?.meta?.changes ?? 0) === 1) {
       claimOk = true;
     } else {
       // Step 2: At-least-once re-delivery only after the cooldown window has elapsed,

@@ -11,6 +11,7 @@ import {
   COMMAND_TTL_MS,
   MAX_COMMANDS_PER_HEARTBEAT,
   MAX_DELIVERY_ATTEMPTS,
+  enqueueDeviceCommand,
   mapCommandRow,
   parseStoredCommandPayload,
   type DeviceCommandRow,
@@ -1639,7 +1640,7 @@ test('concurrent pairing-code redemption allows exactly one device, 8 capabiliti
   assert.equal(pairedAudits, 1);
 });
 
-test('pairing batch zero-row outcome disables device and returns 500 without leaking credential', async () => {
+test('pairing batch zero-row audit via real SQLite RAISE(IGNORE) trigger rolls back completely and allows retry', async () => {
   const h = createHarness();
   const alice = await registerAndroidUser(h, 'pair.zero@gmail.com', 'Alice');
 
@@ -1652,36 +1653,68 @@ test('pairing batch zero-row outcome disables device and returns 500 without lea
     },
     json: { deviceNameHint: 'Zero Row Pixel' },
   });
-  const { pairingCode } = (await issueRes.json()) as { pairingCode: string };
+  const { pairingId, pairingCode } = (await issueRes.json()) as {
+    pairingId: string;
+    pairingCode: string;
+  };
 
-  h.setBatchHook(async (stmts, executeDefault) => {
-    const out = await executeDefault();
-    if (stmts.length === 12) {
-      // Simulate the audit_logs INSERT returning 0 changes.
-      out[11] = { results: [], success: true, meta: { changes: 0 } };
-    }
-    return out;
-  });
+  // Real SQLite zero-row outcome on audit_logs (NOT a mocked meta.changes value).
+  h.sqlite.exec(`
+    CREATE TRIGGER block_pair_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
 
   const pairRes = await h.call('/api/devices/pair', {
     method: 'POST',
     headers: { Authorization: `Bearer ${alice.androidToken}` },
     json: { pairingCode, name: 'Zero Row Pixel', model: 'Pixel 8', manufacturer: 'Google' },
   });
-  h.setBatchHook(null);
-
   assert.equal(pairRes.status, 500);
   const text = await pairRes.text();
   assert.equal(text.includes('deviceCredential'), false);
   assert.match(text, /PAIRING_FAILED/);
 
-  // Compensating disable revoked any inserted device row and cleared its credential hash.
-  const devRow = h.sqlite
-    .prepare('SELECT revoked_at, credential_hash FROM devices WHERE user_id = ?')
-    .get(alice.userId) as { revoked_at: string | null; credential_hash: string | null } | undefined;
-  assert.ok(devRow);
-  assert.ok(devRow.revoked_at);
-  assert.equal(devRow.credential_hash, null);
+  // Inspect actual persisted database state: FULL rollback occurred.
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE user_id = ? AND event_key = 'devicePaired'`).get(alice.userId) as { c: number }).c,
+    0
+  );
+  const codeAfterFail = h.sqlite
+    .prepare('SELECT used_at, paired_device_id FROM device_pairing_codes WHERE id = ?')
+    .get(pairingId) as { used_at: string | null; paired_device_id: string | null };
+  assert.equal(codeAfterFail.used_at, null);
+  assert.equal(codeAfterFail.paired_device_id, null);
+
+  // Retry after transient audit failure recovers cleanly.
+  h.sqlite.exec('DROP TRIGGER block_pair_audit;');
+  const retryRes = await h.call('/api/devices/pair', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.androidToken}` },
+    json: { pairingCode, name: 'Zero Row Pixel', model: 'Pixel 8', manufacturer: 'Google' },
+  });
+  assert.equal(retryRes.status, 201);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    8
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE user_id = ? AND event_key = 'devicePaired'`).get(alice.userId) as { c: number }).c,
+    1
+  );
 });
 
 test('pairing audit failure inside batch rolls back cleanly with no orphaned device and unused code', async () => {
@@ -2208,4 +2241,737 @@ test('frontend API error classification distinguishes 404 not-found from backend
   assert.equal(isNotFoundApiError('COMMAND_NOT_FOUND'), true);
   assert.equal(isNotFoundApiError('API_UNAVAILABLE'), false);
 });
+
+// ---------------------------------------------------------------------------
+// Real-SQLite zero-row & transaction rollback regression tests
+// Note: These tests run against Node 22 node:sqlite with a D1-compatible
+// wrapper using real SQLite triggers (RAISE(IGNORE)) and missing/stale rows —
+// NOT mocked meta.changes values — and inspect actual persisted DB state.
+// ---------------------------------------------------------------------------
+
+test('regression: ACK rolls back completely when mandatory capability side effect affects zero rows and retries cleanly', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'ack.sidefx@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+  const devCred = paired.deviceCredential;
+
+  const q = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  const cmdId = ((await q.json()) as { command: { id: string } }).command.id;
+  await h.call('/api/device/heartbeat', { method: 'POST', headers: { Authorization: `Device ${devCred}` }, json: {} });
+
+  // Install real SQLite trigger ignoring device_capabilities updates (zero rows, no SQL error).
+  h.sqlite.exec(`
+    CREATE TRIGGER block_cap_update BEFORE UPDATE ON device_capabilities
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const ackFail = await h.call(`/api/device/commands/${cmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'REQUEST_CAPABILITY',
+      result: { appConsentGranted: true, osPermissionGranted: true },
+    },
+  });
+  assert.equal(ackFail.status, 500);
+  assert.equal(((await ackFail.json()) as { error: { code: string } }).error.code, 'COMMAND_ACK_FAILED');
+
+  // Persisted DB state MUST NOT leave command terminal or write completion audit.
+  const cmdRow = h.sqlite
+    .prepare('SELECT status, completed_at FROM device_commands WHERE id = ?')
+    .get(cmdId) as { status: string; completed_at: string | null };
+  assert.equal(cmdRow.status, 'delivered');
+  assert.equal(cmdRow.completed_at, null);
+
+  const capRow = h.sqlite
+    .prepare(`SELECT status, owner_consent_granted FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`)
+    .get(devId) as { status: string; owner_consent_granted: number };
+  assert.equal(capRow.status, 'awaiting_permission');
+  assert.equal(capRow.owner_consent_granted, 0);
+
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Also verify missing capability row rolls back ACK completely.
+  h.sqlite.exec('DROP TRIGGER block_cap_update;');
+  const savedCap = h.sqlite
+    .prepare(`SELECT * FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`)
+    .get(devId) as Record<string, unknown>;
+  h.sqlite.prepare(`DELETE FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`).run(devId);
+
+  const ackMissingRow = await h.call(`/api/device/commands/${cmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'REQUEST_CAPABILITY',
+      result: { appConsentGranted: true, osPermissionGranted: true },
+    },
+  });
+  assert.equal(ackMissingRow.status, 500);
+  assert.equal(
+    (h.sqlite.prepare('SELECT status FROM device_commands WHERE id = ?').get(cmdId) as { status: string }).status,
+    'delivered'
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Restore capability row and retry ACK -> succeeds atomically (idempotent: false).
+  h.sqlite
+    .prepare(
+      `INSERT INTO device_capabilities (
+        device_id, capability_key, status, permission_name, owner_consent_granted,
+        requires_live_session, pending_request_at, last_checked_at, note_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      savedCap.device_id as string,
+      savedCap.capability_key as string,
+      savedCap.status as string,
+      savedCap.permission_name as string,
+      savedCap.owner_consent_granted as number,
+      savedCap.requires_live_session as number,
+      savedCap.pending_request_at as string | null,
+      savedCap.last_checked_at as string | null,
+      savedCap.note_key as string,
+      savedCap.updated_at as string
+    );
+
+  const retryAck = await h.call(`/api/device/commands/${cmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'REQUEST_CAPABILITY',
+      result: { appConsentGranted: true, osPermissionGranted: true },
+    },
+  });
+  assert.equal(retryAck.status, 200);
+  const retryBody = (await retryAck.json()) as { idempotent: boolean; command: { status: string } };
+  assert.equal(retryBody.idempotent, false);
+  assert.equal(retryBody.command.status, 'succeeded');
+  assert.equal(
+    (h.sqlite.prepare(`SELECT owner_consent_granted FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`).get(devId) as { owner_consent_granted: number }).owner_consent_granted,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
+test('regression: ACK rolls back completely when mandatory audit_logs insert returns zero rows', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'ack.noaudit@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+  const devCred = paired.deviceCredential;
+
+  const q = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  const cmdId = ((await q.json()) as { command: { id: string } }).command.id;
+  await h.call('/api/device/heartbeat', { method: 'POST', headers: { Authorization: `Device ${devCred}` }, json: {} });
+
+  h.sqlite.exec(`
+    CREATE TRIGGER block_ack_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failRes = await h.call(`/api/device/commands/${cmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'REQUEST_CAPABILITY',
+      result: { appConsentGranted: true, osPermissionGranted: true },
+    },
+  });
+  assert.equal(failRes.status, 500);
+
+  // Command stays delivered, capability stays awaiting_permission, 0 completion audits.
+  assert.equal(
+    (h.sqlite.prepare('SELECT status FROM device_commands WHERE id = ?').get(cmdId) as { status: string }).status,
+    'delivered'
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT status, owner_consent_granted FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`).get(devId) as { status: string; owner_consent_granted: number }).owner_consent_granted,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Retry succeeds cleanly once audit writes resume.
+  h.sqlite.exec('DROP TRIGGER block_ack_audit;');
+  const okRes = await h.call(`/api/device/commands/${cmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'REQUEST_CAPABILITY',
+      result: { appConsentGranted: true, osPermissionGranted: true },
+    },
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
+test('regression: enqueueDeviceCommand rolls back command row when mandatory commandQueued audit returns zero rows', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'enq.noaudit@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+
+  h.sqlite.exec(`
+    CREATE TRIGGER block_enqueue_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  await assert.rejects(() =>
+    enqueueDeviceCommand(h.env, {
+      userId: alice.userId,
+      deviceId: devId,
+      deviceName: paired.device.name,
+      commandType: 'DISCONNECT',
+      payload: { reason: 'owner_requested' },
+      actor: 'Alice',
+      nowMs: h.getNow(),
+      nowIso: new Date(h.getNow()).toISOString(),
+    })
+  );
+
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandQueued'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Retry succeeds cleanly after clearing trigger.
+  h.sqlite.exec('DROP TRIGGER block_enqueue_audit;');
+  const cmd = await enqueueDeviceCommand(h.env, {
+    userId: alice.userId,
+    deviceId: devId,
+    deviceName: paired.device.name,
+    commandType: 'DISCONNECT',
+    payload: { reason: 'owner_requested' },
+    actor: 'Alice',
+    nowMs: h.getNow(),
+    nowIso: new Date(h.getNow()).toISOString(),
+  });
+  assert.equal(cmd.status, 'pending');
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandQueued'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
+test('regression: expiration rolls back when mandatory commandExpired audit returns zero rows and retries cleanly', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'exp.noaudit@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+
+  const q = await h.call(`/api/devices/${devId}/capabilities/camera`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  const cmdId = ((await q.json()) as { command: { id: string } }).command.id;
+
+  h.advanceMs(COMMAND_TTL_MS + 1000);
+  h.sqlite.exec(`
+    CREATE TRIGGER block_expire_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failGet = await h.call(`/api/devices/${devId}/commands/${cmdId}`, {
+    headers: { Cookie: alice.cookieHeader },
+  });
+  assert.equal(failGet.status, 500);
+  assert.equal(
+    (h.sqlite.prepare('SELECT status FROM device_commands WHERE id = ?').get(cmdId) as { status: string }).status,
+    'pending'
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandExpired'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Retry expires atomically with exactly one commandExpired audit.
+  h.sqlite.exec('DROP TRIGGER block_expire_audit;');
+  const okGet = await h.call(`/api/devices/${devId}/commands/${cmdId}`, {
+    headers: { Cookie: alice.cookieHeader },
+  });
+  assert.equal(okGet.status, 200);
+  assert.equal(((await okGet.json()) as { status: string }).status, 'expired');
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandExpired'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
+test('regression: delivery rolls back when mandatory commandDelivered audit returns zero rows and retries cleanly', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'del.noaudit@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+  const devCred = paired.deviceCredential;
+
+  const q = await h.call(`/api/devices/${devId}/capabilities/files`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  const cmdId = ((await q.json()) as { command: { id: string } }).command.id;
+
+  h.sqlite.exec(`
+    CREATE TRIGGER block_delivery_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failHb = await h.call('/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {},
+  });
+  assert.equal(failHb.status, 500);
+
+  const cmdAfterFail = h.sqlite
+    .prepare('SELECT status, delivered_at, attempt_count FROM device_commands WHERE id = ?')
+    .get(cmdId) as { status: string; delivered_at: string | null; attempt_count: number };
+  assert.equal(cmdAfterFail.status, 'pending');
+  assert.equal(cmdAfterFail.delivered_at, null);
+  assert.equal(cmdAfterFail.attempt_count, 0);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandDelivered'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Retry delivers cleanly once audit writes succeed.
+  h.sqlite.exec('DROP TRIGGER block_delivery_audit;');
+  const okHb = await h.call('/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {},
+  });
+  assert.equal(okHb.status, 200);
+  const okBody = (await okHb.json()) as { commands: Array<{ id: string }> };
+  assert.equal(okBody.commands.length, 1);
+  assert.equal(okBody.commands[0].id, cmdId);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandDelivered'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
+test('regression: invalid-payload failure rolls back when mandatory diagnostic audit returns zero rows and retries cleanly', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'inv.noaudit@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+  const devCred = paired.deviceCredential;
+
+  const nowIso = new Date(h.getNow()).toISOString();
+  const expIso = new Date(h.getNow() + COMMAND_TTL_MS).toISOString();
+  const secretMarker = 'RAW_CORRUPT_SECRET_7742';
+
+  h.sqlite
+    .prepare(
+      `INSERT INTO device_commands (
+        id, device_id, user_id, command_type, payload_json, status,
+        created_at, expires_at, updated_at
+      ) VALUES ('cmd_inv_rollback', ?, ?, 'REQUEST_CAPABILITY', ?, 'pending', ?, ?, ?)`
+    )
+    .run(devId, alice.userId, `{"bad":"${secretMarker}"}`, nowIso, expIso, nowIso);
+
+  h.sqlite.exec(`
+    CREATE TRIGGER block_inv_audit BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failHb = await h.call('/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {},
+  });
+  assert.equal(failHb.status, 500);
+
+  // Command stays pending (not delivered and not silently marked failed without audit).
+  const rowAfterFail = h.sqlite
+    .prepare('SELECT status, error_code FROM device_commands WHERE id = ?')
+    .get('cmd_inv_rollback') as { status: string; error_code: string | null };
+  assert.equal(rowAfterFail.status, 'pending');
+  assert.equal(rowAfterFail.error_code, null);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandFailed'`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // Retry after trigger drops marks failed safely without logging raw payload.
+  h.sqlite.exec('DROP TRIGGER block_inv_audit;');
+  const okHb = await h.call('/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: {},
+  });
+  assert.equal(okHb.status, 200);
+  assert.deepEqual(((await okHb.json()) as { commands: unknown[] }).commands, []);
+
+  const rowAfterOk = h.sqlite
+    .prepare('SELECT status, error_code FROM device_commands WHERE id = ?')
+    .get('cmd_inv_rollback') as { status: string; error_code: string | null };
+  assert.equal(rowAfterOk.status, 'failed');
+  assert.equal(rowAfterOk.error_code, 'INVALID_COMMAND_STATE');
+
+  const auditRow = h.sqlite
+    .prepare(`SELECT detail_text FROM audit_logs WHERE device_id = ? AND event_key = 'commandFailed' AND instr(detail_text, '(cmd_inv_rollback)') > 0`)
+    .get(devId) as { detail_text: string } | undefined;
+  assert.ok(auditRow);
+  assert.equal(auditRow.detail_text.includes(secretMarker), false);
+});
+
+test('regression: stale pairing record (used_at IS NOT NULL, paired_device_id IS NULL) cannot authorize device insertion', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'stale.pair@gmail.com', 'Alice');
+
+  const issueRes = await h.call('/api/devices/pairing-codes', {
+    method: 'POST',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { deviceNameHint: 'Stale Pixel' },
+  });
+  const { pairingId, pairingCode } = (await issueRes.json()) as {
+    pairingId: string;
+    pairingCode: string;
+  };
+
+  // Pre-populate stale/inconsistent state: used_at set, paired_device_id NULL.
+  const staleUsedAt = new Date(h.getNow() - 5000).toISOString();
+  h.sqlite
+    .prepare('UPDATE device_pairing_codes SET used_at = ?, paired_device_id = NULL WHERE id = ?')
+    .run(staleUsedAt, pairingId);
+
+  const pairRes = await h.call('/api/devices/pair', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.androidToken}` },
+    json: { pairingCode, name: 'Ghost Device', model: 'Pixel 8', manufacturer: 'Google' },
+  });
+  assert.equal(pairRes.status, 400);
+  const text = await pairRes.text();
+  assert.equal(text.includes('deviceCredential'), false);
+  assert.match(text, /INVALID_PAIRING_CODE/);
+
+  // Verify ZERO devices, ZERO capabilities, ZERO devicePaired audits, and stale row untouched.
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE user_id = ? AND event_key = 'devicePaired'`).get(alice.userId) as { c: number }).c,
+    0
+  );
+  const row = h.sqlite
+    .prepare('SELECT used_at, paired_device_id FROM device_pairing_codes WHERE id = ?')
+    .get(pairingId) as { used_at: string; paired_device_id: string | null };
+  assert.equal(row.used_at, staleUsedAt);
+  assert.equal(row.paired_device_id, null);
+});
+
+test('regression: pairing failure after device insert (pairing update or capability insert zero rows) rolls back cleanly', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'pair.midfail@gmail.com', 'Alice');
+
+  const issueRes = await h.call('/api/devices/pairing-codes', {
+    method: 'POST',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { deviceNameHint: 'MidFail Pixel' },
+  });
+  const { pairingId, pairingCode } = (await issueRes.json()) as {
+    pairingId: string;
+    pairingCode: string;
+  };
+
+  // Case A: pairing code UPDATE returns zero rows after device INSERT.
+  h.sqlite.exec(`
+    CREATE TRIGGER block_pair_update BEFORE UPDATE ON device_pairing_codes
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failA = await h.call('/api/devices/pair', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.androidToken}` },
+    json: { pairingCode, name: 'MidFail Pixel', model: 'Pixel 8', manufacturer: 'Google' },
+  });
+  assert.equal(failA.status, 500);
+  assert.equal((await failA.text()).includes('deviceCredential'), false);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE user_id = ? AND event_key = 'devicePaired'`).get(alice.userId) as { c: number }).c,
+    0
+  );
+  const codeAfterA = h.sqlite
+    .prepare('SELECT used_at, paired_device_id FROM device_pairing_codes WHERE id = ?')
+    .get(pairingId) as { used_at: string | null; paired_device_id: string | null };
+  assert.equal(codeAfterA.used_at, null);
+  assert.equal(codeAfterA.paired_device_id, null);
+
+  // Case B: single capability INSERT returns zero rows (7/8 caps inserted).
+  h.sqlite.exec('DROP TRIGGER block_pair_update;');
+  h.sqlite.exec(`
+    CREATE TRIGGER block_one_cap BEFORE INSERT ON device_capabilities
+    WHEN NEW.capability_key = 'camera'
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const failB = await h.call('/api/devices/pair', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.androidToken}` },
+    json: { pairingCode, name: 'MidFail Pixel', model: 'Pixel 8', manufacturer: 'Google' },
+  });
+  assert.equal(failB.status, 500);
+  assert.equal((await failB.text()).includes('deviceCredential'), false);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE user_id = ? AND event_key = 'devicePaired'`).get(alice.userId) as { c: number }).c,
+    0
+  );
+  const codeAfterB = h.sqlite
+    .prepare('SELECT used_at, paired_device_id FROM device_pairing_codes WHERE id = ?')
+    .get(pairingId) as { used_at: string | null; paired_device_id: string | null };
+  assert.equal(codeAfterB.used_at, null);
+  assert.equal(codeAfterB.paired_device_id, null);
+
+  // Retry succeeds cleanly once triggers are removed.
+  h.sqlite.exec('DROP TRIGGER block_one_cap;');
+  const ok = await h.call('/api/devices/pair', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.androidToken}` },
+    json: { pairingCode, name: 'MidFail Pixel', model: 'Pixel 8', manufacturer: 'Google' },
+  });
+  assert.equal(ok.status, 201);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ?').get(alice.userId) as { c: number }).c,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_capabilities').get() as { c: number }).c,
+    8
+  );
+});
+
+test('regression: owner capability request/revoke, device consent, disconnect, and removal are fully atomic on zero-row failures', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'cap.atomic@gmail.com', 'Alice');
+  const { paired } = await pairDeviceForUser(h, alice);
+  const devId = paired.device.id;
+  const devCred = paired.deviceCredential;
+
+  // 1) Owner capability PATCH when command enqueue returns zero rows (no capability mutation allowed!).
+  h.sqlite.exec(`
+    CREATE TRIGGER block_cmd_insert BEFORE INSERT ON device_commands
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const patchNoCmd = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  assert.equal(patchNoCmd.status, 500);
+  const capAfterNoCmd = h.sqlite
+    .prepare(`SELECT status, owner_consent_granted, pending_request_at FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`)
+    .get(devId) as { status: string; owner_consent_granted: number; pending_request_at: string | null };
+  assert.equal(capAfterNoCmd.pending_request_at, null);
+  assert.equal(capAfterNoCmd.owner_consent_granted, 0);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key IN ('commandQueued', 'permissionRequested')`).get(devId) as { c: number }).c,
+    0
+  );
+  h.sqlite.exec('DROP TRIGGER block_cmd_insert;');
+
+  // 2) Owner capability PATCH when audit insert returns zero rows (rolls back command + cap update!).
+  h.sqlite.exec(`
+    CREATE TRIGGER block_all_audits BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const patchNoAudit = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  assert.equal(patchNoAudit.status, 500);
+  const capAfterNoAudit = h.sqlite
+    .prepare(`SELECT pending_request_at FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`)
+    .get(devId) as { pending_request_at: string | null };
+  assert.equal(capAfterNoAudit.pending_request_at, null);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    0
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key IN ('commandQueued', 'permissionRequested')`).get(devId) as { c: number }).c,
+    0
+  );
+
+  // 3) Device-side consent POST when audit insert returns zero rows (rolls back capability update!).
+  const consentNoAudit = await h.call('/api/device/capabilities/location/consent', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: { granted: true },
+  });
+  assert.equal(consentNoAudit.status, 500);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT owner_consent_granted FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`).get(devId) as { owner_consent_granted: number }).owner_consent_granted,
+    0
+  );
+
+  // 4) Owner disconnect POST when audit insert returns zero rows (rolls back command insert!).
+  const discNoAudit = await h.call(`/api/devices/${devId}/connection`, {
+    method: 'POST',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { status: 'offline' },
+  });
+  assert.equal(discNoAudit.status, 500);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    0
+  );
+
+  // 5) Device removal DELETE when audit insert returns zero rows (rolls back device revocation!).
+  const delNoAudit = await h.call(`/api/devices/${devId}`, {
+    method: 'DELETE',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+  });
+  assert.equal(delNoAudit.status, 500);
+  const devStillActive = h.sqlite
+    .prepare('SELECT revoked_at, credential_hash FROM devices WHERE id = ?')
+    .get(devId) as { revoked_at: string | null; credential_hash: string | null };
+  assert.equal(devStillActive.revoked_at, null);
+  assert.ok(devStillActive.credential_hash);
+
+  // Drop trigger and verify retries succeed cleanly.
+  h.sqlite.exec('DROP TRIGGER block_all_audits;');
+
+  const okPatch = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { grant: true },
+  });
+  assert.equal(okPatch.status, 200);
+  assert.equal(
+    (h.sqlite.prepare('SELECT COUNT(*) AS c FROM device_commands WHERE device_id = ?').get(devId) as { c: number }).c,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandQueued'`).get(devId) as { c: number }).c,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'permissionRequested'`).get(devId) as { c: number }).c,
+    1
+  );
+
+  const okConsent = await h.call('/api/device/capabilities/location/consent', {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: { granted: true },
+  });
+  assert.equal(okConsent.status, 200);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT owner_consent_granted FROM device_capabilities WHERE device_id = ? AND capability_key = 'location'`).get(devId) as { owner_consent_granted: number }).owner_consent_granted,
+    1
+  );
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'permissionGranted'`).get(devId) as { c: number }).c,
+    1
+  );
+
+  const okDisc = await h.call(`/api/devices/${devId}/connection`, {
+    method: 'POST',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+    json: { status: 'offline' },
+  });
+  assert.equal(okDisc.status, 200);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'disconnectRequested'`).get(devId) as { c: number }).c,
+    1
+  );
+
+  const okDel = await h.call(`/api/devices/${devId}`, {
+    method: 'DELETE',
+    headers: { Origin: h.baseOrigin, Cookie: alice.cookieHeader, 'X-CSRF-Token': alice.csrfToken },
+  });
+  assert.equal(okDel.status, 200);
+  assert.equal(
+    (h.sqlite.prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'deviceRemoved'`).get(devId) as { c: number }).c,
+    1
+  );
+});
+
 

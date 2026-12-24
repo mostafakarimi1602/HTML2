@@ -5,7 +5,7 @@ import type {
   DeviceOnlineStatus,
   ManagedDevice,
 } from '../src/types/index.ts';
-import { authenticateRequest, requireCsrf, writeAuditLog } from './auth.ts';
+import { authenticateRequest, requireCsrf } from './auth.ts';
 import { generateId, generateOpaqueToken, sha256Hex } from './crypto.ts';
 import type { Env } from './env.ts';
 import {
@@ -16,12 +16,17 @@ import {
   readJsonBody,
 } from './http.ts';
 import {
+  COMMAND_TTL_MS,
   DEFAULT_COMMAND_LIST_LIMIT,
   MAX_COMMAND_LIST_LIMIT,
   MAX_COMMAND_LIST_OFFSET,
+  buildBatchRollbackAssertion,
+  buildCommandEnqueueStatements,
   deliverPendingCommands,
-  enqueueDeviceCommand,
   expireStaleCommands,
+  findActiveCommand,
+  isBatchInvariantAbortError,
+  isUniqueConstraintError,
   isValidCommandStatus,
   mapCommandRow,
   parseStoredCommandPayload,
@@ -496,28 +501,62 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
       }
 
-      const discRes = await env.DB.prepare(
-        `UPDATE devices SET last_disconnected_at = ?, updated_at = ?
-         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
-      )
-        .bind(nowIso, nowIso, device.id, device.user_id)
-        .run();
-
-      if ((discRes.meta?.changes ?? 0) !== 1) {
-        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      const discAuditId = generateId('aud');
+      let discBatch;
+      try {
+        discBatch = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE devices SET last_disconnected_at = ?, updated_at = ?
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+          ).bind(nowIso, nowIso, device.id, device.user_id),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'connection', 'warning', 'sessionDisconnected', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND last_disconnected_at = ? AND updated_at = ?
+             )`
+          ).bind(
+            discAuditId,
+            device.user_id,
+            device.id,
+            'Device ended its active session',
+            device.name,
+            nowIso,
+            device.id,
+            device.user_id,
+            nowIso,
+            nowIso
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND last_disconnected_at = ? AND updated_at = ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'sessionDisconnected'
+             )`,
+            [device.id, device.user_id, nowIso, nowIso, discAuditId, device.user_id, device.id],
+            nowIso
+          ),
+        ]);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'DISCONNECT_FAILED', 'Device disconnect could not be recorded atomically.');
+        }
+        throw err;
       }
 
-      await writeAuditLog(
-        env,
-        device.user_id,
-        'connection',
-        'warning',
-        'sessionDisconnected',
-        'Device ended its active session',
-        device.name,
-        nowIso,
-        device.id
-      );
+      if ((discBatch[0]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      }
+      if ((discBatch[1]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 500, 'DISCONNECT_FAILED', 'Device disconnect could not be recorded atomically.');
+      }
 
       return jsonResponse(request, env, { ok: true, status: 'offline' }, 200);
     }
@@ -552,53 +591,133 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           : granted
           ? 'connected'
           : 'awaiting_permission';
+      const consentFlag = reportedStatus === 'connected' ? 1 : 0;
       const noteKey =
         reportedStatus === 'unavailable'
           ? spec.unavailableNoteKey
           : granted
           ? spec.readyNoteKey
           : spec.awaitNoteKey;
+      const consentAuditId = generateId('aud');
+      const consentEventKey = granted ? 'permissionGranted' : 'permissionRevoked';
+      const consentDetail = granted
+        ? `Device owner approved ${capability} on Android`
+        : `Device owner revoked ${capability} on Android`;
 
-      const consentRes = await env.DB.prepare(
-        `UPDATE device_capabilities
-         SET status = ?, owner_consent_granted = ?, pending_request_at = NULL,
-             last_checked_at = ?, note_key = ?, updated_at = ?
-         WHERE device_id = ? AND capability_key = ?
-           AND EXISTS (
-             SELECT 1 FROM devices
-             WHERE id = ? AND user_id = ? AND revoked_at IS NULL
-           )`
-      )
-        .bind(
-          reportedStatus,
-          reportedStatus === 'connected' ? 1 : 0,
-          nowIso,
-          noteKey,
-          nowIso,
-          device.id,
-          capability,
-          device.id,
-          device.user_id
-        )
-        .run();
-
-      if ((consentRes.meta?.changes ?? 0) !== 1) {
-        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      let consentBatch;
+      try {
+        consentBatch = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE device_capabilities
+             SET status = ?, owner_consent_granted = ?, pending_request_at = NULL,
+                 last_checked_at = ?, note_key = ?, updated_at = ?
+             WHERE device_id = ? AND capability_key = ?
+               AND EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )`
+          ).bind(
+            reportedStatus,
+            consentFlag,
+            nowIso,
+            noteKey,
+            nowIso,
+            device.id,
+            capability,
+            device.id,
+            device.user_id
+          ),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'permission', ?, ?, ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM device_capabilities
+               WHERE device_id = ? AND capability_key = ?
+                 AND status = ? AND owner_consent_granted = ?
+                 AND pending_request_at IS NULL AND last_checked_at = ?
+                 AND note_key = ? AND updated_at = ?
+             )
+             AND EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+             )`
+          ).bind(
+            consentAuditId,
+            device.user_id,
+            device.id,
+            granted ? 'info' : 'warning',
+            consentEventKey,
+            consentDetail,
+            device.name,
+            nowIso,
+            device.id,
+            capability,
+            reportedStatus,
+            consentFlag,
+            nowIso,
+            noteKey,
+            nowIso,
+            device.id,
+            device.user_id
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM device_capabilities
+               WHERE device_id = ? AND capability_key = ?
+                 AND status = ? AND owner_consent_granted = ?
+                 AND pending_request_at IS NULL AND last_checked_at = ?
+                 AND note_key = ? AND updated_at = ?
+             )
+             AND EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = ?
+             )`,
+            [
+              device.id,
+              capability,
+              reportedStatus,
+              consentFlag,
+              nowIso,
+              noteKey,
+              nowIso,
+              device.id,
+              device.user_id,
+              consentAuditId,
+              device.user_id,
+              device.id,
+              consentEventKey,
+            ],
+            nowIso
+          ),
+        ]);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'CONSENT_UPDATE_FAILED', 'Capability consent update could not be recorded atomically.');
+        }
+        throw err;
       }
 
-      await writeAuditLog(
-        env,
-        device.user_id,
-        'permission',
-        granted ? 'info' : 'warning',
-        granted ? 'permissionGranted' : 'permissionRevoked',
-        granted
-          ? `Device owner approved ${capability} on Android`
-          : `Device owner revoked ${capability} on Android`,
-        device.name,
-        nowIso,
-        device.id
-      );
+      if ((consentBatch[0]?.meta?.changes ?? 0) !== 1) {
+        const activeDevice = await env.DB.prepare(
+          `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+        )
+          .bind(device.id, device.user_id)
+          .first<{ id: string }>();
+        if (!activeDevice) {
+          return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+        }
+        return errorResponse(request, env, 500, 'CONSENT_UPDATE_FAILED', 'Capability state could not be updated.');
+      }
+      if ((consentBatch[1]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 500, 'CONSENT_UPDATE_FAILED', 'Capability consent update could not be recorded atomically.');
+      }
 
       const updated = await loadSingleUserDevice(env, device.user_id, device.id, nowMs);
       return jsonResponse(request, env, { ok: true, device: updated }, 200);
@@ -795,13 +914,35 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       ];
 
       let hasSideEffectStatement = false;
+      let sideEffectInvariantSql = '1 = 1';
+      let sideEffectInvariantBindings: unknown[] = [];
+
       if (validation.status === 'succeeded') {
         if (cmdRow.command_type === 'REQUEST_CAPABILITY' && 'capability' in storedPayload) {
           const capKey = storedPayload.capability;
           const spec = CAPABILITY_SPECS[capKey];
           const r = validation.result as { appConsentGranted: boolean; osPermissionGranted: boolean };
           const fullyApproved = r.appConsentGranted && r.osPermissionGranted;
+          const targetStatus = fullyApproved ? 'connected' : 'awaiting_permission';
+          const targetConsent = fullyApproved ? 1 : 0;
+          const targetNoteKey = fullyApproved ? spec.readyNoteKey : spec.awaitNoteKey;
           hasSideEffectStatement = true;
+          sideEffectInvariantSql = `EXISTS (
+            SELECT 1 FROM device_capabilities
+            WHERE device_id = ? AND capability_key = ?
+              AND status = ? AND owner_consent_granted = ?
+              AND pending_request_at IS NULL AND last_checked_at = ?
+              AND note_key = ? AND updated_at = ?
+          )`;
+          sideEffectInvariantBindings = [
+            device.id,
+            capKey,
+            targetStatus,
+            targetConsent,
+            nowIso,
+            targetNoteKey,
+            nowIso,
+          ];
           batchStatements.push(
             env.DB.prepare(
               `UPDATE device_capabilities
@@ -828,10 +969,10 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
                      AND instr(detail_text, '(' || ? || ')') > 0
                  )`
             ).bind(
-              fullyApproved ? 'connected' : 'awaiting_permission',
-              fullyApproved ? 1 : 0,
+              targetStatus,
+              targetConsent,
               nowIso,
-              fullyApproved ? spec.readyNoteKey : spec.awaitNoteKey,
+              targetNoteKey,
               nowIso,
               device.id,
               capKey,
@@ -850,6 +991,20 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           const capKey = storedPayload.capability;
           const spec = CAPABILITY_SPECS[capKey];
           hasSideEffectStatement = true;
+          sideEffectInvariantSql = `EXISTS (
+            SELECT 1 FROM device_capabilities
+            WHERE device_id = ? AND capability_key = ?
+              AND status = 'awaiting_permission' AND owner_consent_granted = 0
+              AND pending_request_at IS NULL AND last_checked_at = ?
+              AND note_key = ? AND updated_at = ?
+          )`;
+          sideEffectInvariantBindings = [
+            device.id,
+            capKey,
+            nowIso,
+            spec.awaitNoteKey,
+            nowIso,
+          ];
           batchStatements.push(
             env.DB.prepare(
               `UPDATE device_capabilities
@@ -894,6 +1049,12 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           );
         } else if (cmdRow.command_type === 'DISCONNECT') {
           hasSideEffectStatement = true;
+          sideEffectInvariantSql = `EXISTS (
+            SELECT 1 FROM devices
+            WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+              AND last_disconnected_at = ? AND updated_at = ?
+          )`;
+          sideEffectInvariantBindings = [device.id, device.user_id, nowIso, nowIso];
           batchStatements.push(
             env.DB.prepare(
               `UPDATE devices
@@ -972,7 +1133,83 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         )
       );
 
-      const batchResults = await env.DB.batch(batchStatements);
+      // Transaction-level completeness assertion: if the command became terminal in this batch,
+      // roll back the ENTIRE batch whenever the mandatory audit log OR mandatory side effect is missing.
+      const ackAssertionSql = hasSideEffectStatement
+        ? `EXISTS (
+             SELECT 1 FROM device_commands
+             WHERE id = ? AND device_id = ? AND user_id = ?
+               AND status = ? AND completed_at = ? AND expires_at > ?
+           )
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE user_id = ? AND device_id = ?
+                 AND event_key IN ('commandSucceeded', 'commandFailed')
+                 AND instr(detail_text, '(' || ? || ')') > 0
+             )
+             OR (
+               EXISTS (SELECT 1 FROM audit_logs WHERE id = ?)
+               AND NOT (${sideEffectInvariantSql})
+             )
+           )`
+        : `EXISTS (
+             SELECT 1 FROM device_commands
+             WHERE id = ? AND device_id = ? AND user_id = ?
+               AND status = ? AND completed_at = ? AND expires_at > ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ? AND device_id = ?
+               AND event_key IN ('commandSucceeded', 'commandFailed')
+               AND instr(detail_text, '(' || ? || ')') > 0
+           )`;
+
+      const ackAssertionBindings = hasSideEffectStatement
+        ? [
+            commandId,
+            device.id,
+            device.user_id,
+            validation.status,
+            nowIso,
+            nowIso,
+            device.user_id,
+            device.id,
+            commandId,
+            auditId,
+            ...sideEffectInvariantBindings,
+          ]
+        : [
+            commandId,
+            device.id,
+            device.user_id,
+            validation.status,
+            nowIso,
+            nowIso,
+            device.user_id,
+            device.id,
+            commandId,
+          ];
+
+      batchStatements.push(
+        buildBatchRollbackAssertion(env.DB, ackAssertionSql, ackAssertionBindings, nowIso)
+      );
+
+      let batchResults;
+      try {
+        batchResults = await env.DB.batch(batchStatements);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(
+            request,
+            env,
+            500,
+            'COMMAND_ACK_FAILED',
+            'Command acknowledgement could not complete atomically; no partial changes were committed.'
+          );
+        }
+        throw err;
+      }
 
       if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
         const activeDevice = await env.DB.prepare(
@@ -1132,33 +1369,62 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       const pairingId = generateId('pair');
       const expiresAt = new Date(nowMs + PAIRING_CODE_TTL_MS).toISOString();
 
-      await env.DB.prepare(
-        `INSERT INTO device_pairing_codes (
-          id, user_id, code_hash, device_name_hint, owner_label_hint,
-          created_at, expires_at, used_at, revoked_at, paired_device_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`
-      )
-        .bind(
-          pairingId,
-          auth.row.session_user_id,
-          codeHash,
-          deviceNameHint,
-          ownerLabelHint,
-          nowIso,
-          expiresAt
-        )
-        .run();
-
-      await writeAuditLog(
-        env,
-        auth.row.session_user_id,
-        'pairing',
-        'info',
-        'pairingCodeIssued',
-        `Issued single-use pairing code (${pairingId})`,
-        auth.row.full_name,
-        nowIso
-      );
+      const issueAuditId = generateId('aud');
+      try {
+        const issueBatch = await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO device_pairing_codes (
+              id, user_id, code_hash, device_name_hint, owner_label_hint,
+              created_at, expires_at, used_at, revoked_at, paired_device_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`
+          ).bind(
+            pairingId,
+            auth.row.session_user_id,
+            codeHash,
+            deviceNameHint,
+            ownerLabelHint,
+            nowIso,
+            expiresAt
+          ),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, NULL, 'pairing', 'info', 'pairingCodeIssued', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM device_pairing_codes WHERE id = ? AND user_id = ?
+             )`
+          ).bind(
+            issueAuditId,
+            auth.row.session_user_id,
+            `Issued single-use pairing code (${pairingId})`,
+            auth.row.full_name,
+            nowIso,
+            pairingId,
+            auth.row.session_user_id
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM device_pairing_codes WHERE id = ? AND user_id = ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND event_key = 'pairingCodeIssued'
+             )`,
+            [pairingId, auth.row.session_user_id, issueAuditId, auth.row.session_user_id],
+            nowIso
+          ),
+        ]);
+        if ((issueBatch[0]?.meta?.changes ?? 0) !== 1 || (issueBatch[1]?.meta?.changes ?? 0) !== 1) {
+          return errorResponse(request, env, 500, 'PAIRING_CODE_ISSUE_FAILED', 'Pairing code could not be issued atomically.');
+        }
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'PAIRING_CODE_ISSUE_FAILED', 'Pairing code could not be issued atomically.');
+        }
+        throw err;
+      }
 
       return jsonResponse(
         request,
@@ -1295,7 +1561,15 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
             pending_request_at, last_checked_at, note_key, updated_at
           )
           SELECT ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?
-          WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)`
+          WHERE EXISTS (
+            SELECT 1 FROM devices
+            WHERE id = ? AND user_id = ? AND pairing_code_ref = ?
+          )
+          AND EXISTS (
+            SELECT 1 FROM device_pairing_codes
+            WHERE id = ? AND user_id = ? AND used_at IS NOT NULL
+              AND revoked_at IS NULL AND paired_device_id = ?
+          )`
         ).bind(
           deviceId,
           capKey,
@@ -1305,80 +1579,165 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           noteKey,
           nowIso,
           deviceId,
-          auth.row.session_user_id
+          auth.row.session_user_id,
+          pairingRef,
+          pairingRow.id,
+          auth.row.session_user_id,
+          deviceId
         );
       });
 
-      const batchResults = await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE device_pairing_codes
-           SET used_at = ?
-           WHERE id = ? AND user_id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`
-        ).bind(nowIso, pairingRow.id, auth.row.session_user_id, nowIso),
-        env.DB.prepare(
-          `INSERT INTO devices (
-            id, user_id, name, model, manufacturer, android_version, app_client_version,
-            owner_label, pairing_code_ref, credential_hash, paired_at,
-            last_heartbeat_at, last_disconnected_at, battery_level, is_charging,
-            connection_type, require_prompt_per_session, show_persistent_notification,
-            allow_unattended_access, revoked_at, created_at, updated_at
-          )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 'unknown', 1, 1, 0, NULL, ?, ?
-          WHERE EXISTS (
-            SELECT 1 FROM device_pairing_codes
-            WHERE id = ? AND user_id = ? AND used_at IS NOT NULL AND revoked_at IS NULL AND paired_device_id IS NULL
-          )
-          AND NOT EXISTS (SELECT 1 FROM devices WHERE pairing_code_ref = ?)`
-        ).bind(
-          deviceId,
-          auth.row.session_user_id,
-          deviceName,
-          model,
-          manufacturer,
-          androidVersion,
-          appClientVersion,
-          ownerLabel,
-          pairingRef,
-          credentialHash,
-          nowIso,
-          nowIso,
-          nowIso,
-          pairingRow.id,
-          auth.row.session_user_id,
-          pairingRef
-        ),
-        env.DB.prepare(
-          `UPDATE device_pairing_codes
-           SET paired_device_id = ?
-           WHERE id = ? AND paired_device_id IS NULL AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)`
-        ).bind(deviceId, pairingRow.id, deviceId, auth.row.session_user_id),
-        ...capabilityInserts,
-        env.DB.prepare(
-          `INSERT INTO audit_logs (
-             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
-           )
-           SELECT ?, ?, ?, 'pairing', 'info', 'devicePaired', ?, ?, ?
-           WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)`
-        ).bind(
-          pairingAuditId,
-          auth.row.session_user_id,
-          deviceId,
-          `Paired ${deviceName} (${model})`,
-          auth.row.full_name,
-          nowIso,
-          deviceId,
-          auth.row.session_user_id
-        ),
-      ]);
+      // Redemption-bound atomic pairing batch:
+      // 0) Insert device ONLY when pairing code is strictly unused, unrevoked, unexpired,
+      //    has paired_device_id IS NULL, and has never been referenced by any device row.
+      // 1) Bind device_pairing_codes.paired_device_id = deviceId in the same transaction
+      //    so FK integrity holds AND every downstream step proves ownership by this exact deviceId.
+      // 2..9) Insert all 8 capability rows bound to deviceId + paired_device_id = deviceId.
+      // 10) Insert mandatory devicePaired audit event bound to deviceId + paired_device_id = deviceId.
+      // 11) Transaction-level rollback assertion: if deviceId exists in this batch,
+      //     its pairing binding, all 8 capabilities, and devicePaired audit MUST all exist;
+      //     otherwise CHECK constraint fails and rolls back the entire transaction.
+      let batchResults;
+      try {
+        batchResults = await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO devices (
+              id, user_id, name, model, manufacturer, android_version, app_client_version,
+              owner_label, pairing_code_ref, credential_hash, paired_at,
+              last_heartbeat_at, last_disconnected_at, battery_level, is_charging,
+              connection_type, require_prompt_per_session, show_persistent_notification,
+              allow_unattended_access, revoked_at, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 'unknown', 1, 1, 0, NULL, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM device_pairing_codes
+              WHERE id = ? AND user_id = ?
+                AND used_at IS NULL AND revoked_at IS NULL
+                AND expires_at > ? AND paired_device_id IS NULL
+            )
+            AND NOT EXISTS (SELECT 1 FROM devices WHERE pairing_code_ref = ?)`
+          ).bind(
+            deviceId,
+            auth.row.session_user_id,
+            deviceName,
+            model,
+            manufacturer,
+            androidVersion,
+            appClientVersion,
+            ownerLabel,
+            pairingRef,
+            credentialHash,
+            nowIso,
+            nowIso,
+            nowIso,
+            pairingRow.id,
+            auth.row.session_user_id,
+            nowIso,
+            pairingRef
+          ),
+          env.DB.prepare(
+            `UPDATE device_pairing_codes
+             SET used_at = ?, paired_device_id = ?
+             WHERE id = ? AND user_id = ?
+               AND used_at IS NULL AND revoked_at IS NULL
+               AND expires_at > ? AND paired_device_id IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND pairing_code_ref = ?
+               )`
+          ).bind(
+            nowIso,
+            deviceId,
+            pairingRow.id,
+            auth.row.session_user_id,
+            nowIso,
+            deviceId,
+            auth.row.session_user_id,
+            pairingRef
+          ),
+          ...capabilityInserts,
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'pairing', 'info', 'devicePaired', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND pairing_code_ref = ?
+             )
+             AND EXISTS (
+               SELECT 1 FROM device_pairing_codes
+               WHERE id = ? AND user_id = ? AND used_at IS NOT NULL
+                 AND revoked_at IS NULL AND paired_device_id = ?
+             )`
+          ).bind(
+            pairingAuditId,
+            auth.row.session_user_id,
+            deviceId,
+            `Paired ${deviceName} (${model})`,
+            auth.row.full_name,
+            nowIso,
+            deviceId,
+            auth.row.session_user_id,
+            pairingRef,
+            pairingRow.id,
+            auth.row.session_user_id,
+            deviceId
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ?
+             )
+             AND (
+               NOT EXISTS (
+                 SELECT 1 FROM device_pairing_codes
+                 WHERE id = ? AND user_id = ? AND used_at IS NOT NULL
+                   AND revoked_at IS NULL AND paired_device_id = ?
+               )
+               OR (SELECT COUNT(*) FROM device_capabilities WHERE device_id = ?) != ?
+               OR NOT EXISTS (
+                 SELECT 1 FROM audit_logs
+                 WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'devicePaired'
+               )
+             )`,
+            [
+              deviceId,
+              auth.row.session_user_id,
+              pairingRow.id,
+              auth.row.session_user_id,
+              deviceId,
+              deviceId,
+              SUPPORTED_CAPABILITIES.length,
+              pairingAuditId,
+              auth.row.session_user_id,
+              deviceId,
+            ],
+            nowIso
+          ),
+        ]);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err) || isUniqueConstraintError(err)) {
+          return errorResponse(
+            request,
+            env,
+            500,
+            'PAIRING_FAILED',
+            'Device pairing could not be completed atomically. Please try again or generate a new pairing code.'
+          );
+        }
+        throw err;
+      }
 
-      // Statement 0: pairing-code consumption. Zero rows means code already used/revoked/expired.
+      // Statement 0: device insertion gated on unused pairing code. Zero rows means code already used/revoked/expired/stale.
       if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
         return errorResponse(request, env, 400, 'INVALID_PAIRING_CODE', 'Pairing code is invalid or expired.');
       }
 
-      const expectedBatchLength = 3 + capabilityInserts.length + 1;
-      let pairingBatchHealthy = batchResults.length === expectedBatchLength;
-      for (let i = 1; i < expectedBatchLength; i += 1) {
+      const expectedMandatoryStatements = 2 + capabilityInserts.length + 1;
+      let pairingBatchHealthy = batchResults.length >= expectedMandatoryStatements;
+      for (let i = 1; i < expectedMandatoryStatements; i += 1) {
         if ((batchResults[i]?.meta?.changes ?? 0) !== 1) {
           pairingBatchHealthy = false;
           break;
@@ -1386,16 +1745,6 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       }
 
       if (!pairingBatchHealthy) {
-        // Compensating guard: ensure a partially committed device credential can never authenticate.
-        if ((batchResults[1]?.meta?.changes ?? 0) === 1) {
-          await env.DB.prepare(
-            `UPDATE devices SET revoked_at = ?, credential_hash = NULL, updated_at = ?
-             WHERE id = ? AND user_id = ?`
-          )
-            .bind(nowIso, nowIso, deviceId, auth.row.session_user_id)
-            .run()
-            .catch(() => {});
-        }
         return errorResponse(
           request,
           env,
@@ -1477,12 +1826,27 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       }
 
       const spec = CAPABILITY_SPECS[capability];
-      let command;
-      try {
-        if (parsed.body.grant) {
-          // Website may only initiate a permission request; Android must confirm consent.
-          const capUpdate = await env.DB.prepare(
-            `UPDATE device_capabilities
+      const isGrantRequest = parsed.body.grant;
+      const commandType = isGrantRequest ? 'REQUEST_CAPABILITY' : 'REVOKE_CAPABILITY';
+      const payloadJson = JSON.stringify({ capability });
+      const ownerEventKey = isGrantRequest ? 'permissionRequested' : 'permissionRevoked';
+      const ownerSeverity = isGrantRequest ? 'info' : 'warning';
+
+      await expireStaleCommands(
+        env,
+        { deviceId, userId: auth.row.session_user_id, deviceName: owned.name },
+        nowIso
+      );
+
+      let commandRow: DeviceCommandRow | null = null;
+      const applyExistingCommandBatch = async (existing: DeviceCommandRow): Promise<boolean> => {
+        const permAuditId = generateId('aud');
+        const ownerDetail = isGrantRequest
+          ? `Requested ${capability} permission (awaiting Android confirmation)`
+          : `Revoked ${capability} backend authorization and queued REVOKE_CAPABILITY (${existing.id})`;
+
+        const capUpdateSql = isGrantRequest
+          ? `UPDATE device_capabilities
              SET status = 'awaiting_permission',
                  owner_consent_granted = 0,
                  pending_request_at = ?,
@@ -1492,40 +1856,13 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
                AND EXISTS (
                  SELECT 1 FROM devices
                  WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )
+               AND EXISTS (
+                 SELECT 1 FROM device_commands
+                 WHERE id = ? AND device_id = ? AND user_id = ?
+                   AND status IN ('pending', 'delivered') AND expires_at > ?
                )`
-          )
-            .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability, deviceId, auth.row.session_user_id)
-            .run();
-          if ((capUpdate.meta?.changes ?? 0) !== 1) {
-            return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
-          }
-
-          command = await enqueueDeviceCommand(env, {
-            userId: auth.row.session_user_id,
-            deviceId,
-            deviceName: owned.name,
-            commandType: 'REQUEST_CAPABILITY',
-            payload: { capability },
-            actor: auth.row.full_name,
-            nowMs,
-            nowIso,
-          });
-
-          await writeAuditLog(
-            env,
-            auth.row.session_user_id,
-            'permission',
-            'info',
-            'permissionRequested',
-            `Requested ${capability} permission (awaiting Android confirmation)`,
-            auth.row.full_name,
-            nowIso,
-            deviceId
-          );
-        } else {
-          // Immediately mark backend state unauthorized and queue REVOKE_CAPABILITY for Android.
-          const capUpdate = await env.DB.prepare(
-            `UPDATE device_capabilities
+          : `UPDATE device_capabilities
              SET status = 'awaiting_permission',
                  owner_consent_granted = 0,
                  pending_request_at = NULL,
@@ -1536,44 +1873,358 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
                AND EXISTS (
                  SELECT 1 FROM devices
                  WHERE id = ? AND user_id = ? AND revoked_at IS NULL
-               )`
-          )
-            .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability, deviceId, auth.row.session_user_id)
-            .run();
-          if ((capUpdate.meta?.changes ?? 0) !== 1) {
-            return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
-          }
+               )
+               AND EXISTS (
+                 SELECT 1 FROM device_commands
+                 WHERE id = ? AND device_id = ? AND user_id = ?
+                   AND status IN ('pending', 'delivered') AND expires_at > ?
+               )`;
 
-          command = await enqueueDeviceCommand(env, {
-            userId: auth.row.session_user_id,
-            deviceId,
-            deviceName: owned.name,
-            commandType: 'REVOKE_CAPABILITY',
-            payload: { capability },
-            actor: auth.row.full_name,
-            nowMs,
+        const existingCapCheckSql = isGrantRequest
+          ? `EXISTS (
+               SELECT 1 FROM device_capabilities
+               WHERE device_id = ? AND capability_key = ?
+                 AND status = 'awaiting_permission' AND owner_consent_granted = 0
+                 AND pending_request_at = ? AND note_key = ? AND updated_at = ?
+             )`
+          : `EXISTS (
+               SELECT 1 FROM device_capabilities
+               WHERE device_id = ? AND capability_key = ?
+                 AND status = 'awaiting_permission' AND owner_consent_granted = 0
+                 AND pending_request_at IS NULL AND last_checked_at = ?
+                 AND note_key = ? AND updated_at = ?
+             )`;
+
+        const capCheckBindings = [deviceId, capability, nowIso, spec.awaitNoteKey, nowIso];
+
+        const batch = await env.DB.batch([
+          env.DB.prepare(capUpdateSql).bind(
             nowIso,
-          });
-
-          await writeAuditLog(
-            env,
+            spec.awaitNoteKey,
+            nowIso,
+            deviceId,
+            capability,
+            deviceId,
             auth.row.session_user_id,
-            'permission',
-            'warning',
-            'permissionRevoked',
-            `Revoked ${capability} backend authorization and queued REVOKE_CAPABILITY (${command.id})`,
+            existing.id,
+            deviceId,
+            auth.row.session_user_id,
+            nowIso
+          ),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'permission', ?, ?, ?, ?, ?
+             WHERE ${existingCapCheckSql}
+               AND EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )
+               AND EXISTS (
+                 SELECT 1 FROM device_commands
+                 WHERE id = ? AND device_id = ? AND user_id = ?
+                   AND status IN ('pending', 'delivered') AND expires_at > ?
+               )`
+          ).bind(
+            permAuditId,
+            auth.row.session_user_id,
+            deviceId,
+            ownerSeverity,
+            ownerEventKey,
+            ownerDetail,
             auth.row.full_name,
             nowIso,
-            deviceId
-          );
+            ...capCheckBindings,
+            deviceId,
+            auth.row.session_user_id,
+            existing.id,
+            deviceId,
+            auth.row.session_user_id,
+            nowIso
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM device_commands
+               WHERE id = ? AND device_id = ? AND user_id = ?
+                 AND status IN ('pending', 'delivered') AND expires_at > ?
+             )
+             AND ${existingCapCheckSql}
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = ?
+             )`,
+            [
+              existing.id,
+              deviceId,
+              auth.row.session_user_id,
+              nowIso,
+              ...capCheckBindings,
+              permAuditId,
+              auth.row.session_user_id,
+              deviceId,
+              ownerEventKey,
+            ],
+            nowIso
+          ),
+        ]);
+
+        return (batch[0]?.meta?.changes ?? 0) === 1 && (batch[1]?.meta?.changes ?? 0) === 1;
+      };
+
+      try {
+        // Attempt atomic single-batch command creation + capability update + both mandatory audit events.
+        const existingBefore = await findActiveCommand(env, {
+          userId: auth.row.session_user_id,
+          deviceId,
+          commandType,
+          payloadJson,
+          nowIso,
+        });
+
+        if (existingBefore) {
+          const ok = await applyExistingCommandBatch(existingBefore);
+          if (ok) {
+            commandRow = existingBefore;
+          }
+        }
+
+        if (!commandRow) {
+          const commandId = generateId('cmd');
+          const cmdAuditId = generateId('aud');
+          const permAuditId = generateId('aud');
+          const expiresAt = new Date(nowMs + COMMAND_TTL_MS).toISOString();
+          const ownerDetail = isGrantRequest
+            ? `Requested ${capability} permission (awaiting Android confirmation)`
+            : `Revoked ${capability} backend authorization and queued REVOKE_CAPABILITY (${commandId})`;
+
+          const [cmdInsert, cmdQueuedAuditInsert] = buildCommandEnqueueStatements(env, {
+            commandId,
+            auditId: cmdAuditId,
+            userId: auth.row.session_user_id,
+            deviceId,
+            commandType,
+            payloadJson,
+            actor: auth.row.full_name,
+            nowIso,
+            expiresAt,
+          });
+
+          const capUpdateSql = isGrantRequest
+            ? `UPDATE device_capabilities
+               SET status = 'awaiting_permission',
+                   owner_consent_granted = 0,
+                   pending_request_at = ?,
+                   note_key = ?,
+                   updated_at = ?
+               WHERE device_id = ? AND capability_key = ?
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )`
+            : `UPDATE device_capabilities
+               SET status = 'awaiting_permission',
+                   owner_consent_granted = 0,
+                   pending_request_at = NULL,
+                   last_checked_at = ?,
+                   note_key = ?,
+                   updated_at = ?
+               WHERE device_id = ? AND capability_key = ?
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )`;
+
+          const capCheckSql = isGrantRequest
+            ? `EXISTS (
+                 SELECT 1 FROM device_capabilities
+                 WHERE device_id = ? AND capability_key = ?
+                   AND status = 'awaiting_permission' AND owner_consent_granted = 0
+                   AND pending_request_at = ? AND note_key = ? AND updated_at = ?
+               )`
+            : `EXISTS (
+                 SELECT 1 FROM device_capabilities
+                 WHERE device_id = ? AND capability_key = ?
+                   AND status = 'awaiting_permission' AND owner_consent_granted = 0
+                   AND pending_request_at IS NULL AND last_checked_at = ?
+                   AND note_key = ? AND updated_at = ?
+               )`;
+          const capCheckBindings = [deviceId, capability, nowIso, spec.awaitNoteKey, nowIso];
+
+          try {
+            const batchResults = await env.DB.batch([
+              cmdInsert,
+              env.DB.prepare(capUpdateSql).bind(
+                nowIso,
+                spec.awaitNoteKey,
+                nowIso,
+                deviceId,
+                capability,
+                deviceId,
+                auth.row.session_user_id,
+                commandId,
+                deviceId,
+                auth.row.session_user_id
+              ),
+              cmdQueuedAuditInsert,
+              env.DB.prepare(
+                `INSERT INTO audit_logs (
+                   id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+                 )
+                 SELECT ?, ?, ?, 'permission', ?, ?, ?, ?, ?
+                 WHERE EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )`
+              ).bind(
+                permAuditId,
+                auth.row.session_user_id,
+                deviceId,
+                ownerSeverity,
+                ownerEventKey,
+                ownerDetail,
+                auth.row.full_name,
+                nowIso,
+                commandId,
+                deviceId,
+                auth.row.session_user_id,
+                deviceId,
+                auth.row.session_user_id
+              ),
+              buildBatchRollbackAssertion(
+                env.DB,
+                `EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )
+                 AND (
+                   NOT (${capCheckSql})
+                   OR NOT EXISTS (
+                     SELECT 1 FROM audit_logs
+                     WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'commandQueued'
+                   )
+                   OR NOT EXISTS (
+                     SELECT 1 FROM audit_logs
+                     WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = ?
+                   )
+                 )`,
+                [
+                  commandId,
+                  deviceId,
+                  auth.row.session_user_id,
+                  ...capCheckBindings,
+                  cmdAuditId,
+                  auth.row.session_user_id,
+                  deviceId,
+                  permAuditId,
+                  auth.row.session_user_id,
+                  deviceId,
+                  ownerEventKey,
+                ],
+                nowIso
+              ),
+            ]);
+
+            if ((batchResults[0]?.meta?.changes ?? 0) === 1) {
+              if (
+                (batchResults[1]?.meta?.changes ?? 0) !== 1 ||
+                (batchResults[2]?.meta?.changes ?? 0) !== 1 ||
+                (batchResults[3]?.meta?.changes ?? 0) !== 1
+              ) {
+                return errorResponse(
+                  request,
+                  env,
+                  500,
+                  'CAPABILITY_UPDATE_FAILED',
+                  'Capability change could not be completed atomically.'
+                );
+              }
+              commandRow = await env.DB.prepare(
+                `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
+              )
+                .bind(commandId, deviceId, auth.row.session_user_id)
+                .first<DeviceCommandRow>();
+            }
+          } catch (err) {
+            if (!isUniqueConstraintError(err)) {
+              throw err;
+            }
+          }
+        }
+
+        if (!commandRow) {
+          const raceExisting = await findActiveCommand(env, {
+            userId: auth.row.session_user_id,
+            deviceId,
+            commandType,
+            payloadJson,
+            nowIso,
+          });
+          if (raceExisting) {
+            const ok = await applyExistingCommandBatch(raceExisting);
+            if (!ok) {
+              const activeDevice = await env.DB.prepare(
+                `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+              )
+                .bind(deviceId, auth.row.session_user_id)
+                .first<{ id: string }>();
+              if (!activeDevice) {
+                return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+              }
+              return errorResponse(
+                request,
+                env,
+                500,
+                'CAPABILITY_UPDATE_FAILED',
+                'Capability change could not be completed atomically.'
+              );
+            }
+            commandRow = raceExisting;
+          } else {
+            const activeDevice = await env.DB.prepare(
+              `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+            )
+              .bind(deviceId, auth.row.session_user_id)
+              .first<{ id: string }>();
+            if (!activeDevice) {
+              return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+            }
+            return errorResponse(
+              request,
+              env,
+              500,
+              'CAPABILITY_UPDATE_FAILED',
+              'Capability change could not be completed atomically.'
+            );
+          }
         }
       } catch (err) {
-        if (err instanceof Error && err.message === 'DEVICE_NOT_FOUND') {
-          return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(
+            request,
+            env,
+            500,
+            'CAPABILITY_UPDATE_FAILED',
+            'Capability change could not be completed atomically; no partial changes were committed.'
+          );
         }
         throw err;
       }
 
+      const command = mapCommandRow(commandRow);
       const updated = await loadSingleUserDevice(env, auth.row.session_user_id, deviceId, nowMs);
       return jsonResponse(request, env, { ...updated, command }, 200);
     }
@@ -1629,38 +2280,82 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
       }
 
-      const policyRes = await env.DB.prepare(
-        `UPDATE devices
-         SET require_prompt_per_session = ?,
-             show_persistent_notification = ?,
-             allow_unattended_access = 0,
-             updated_at = ?
-         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
-      )
-        .bind(
-          parsed.body.requirePromptPerSession ? 1 : 0,
-          parsed.body.showPersistentNotification ? 1 : 0,
-          nowIso,
-          deviceId,
-          auth.row.session_user_id
-        )
-        .run();
-
-      if ((policyRes.meta?.changes ?? 0) !== 1) {
-        return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+      const reqPrompt = parsed.body.requirePromptPerSession ? 1 : 0;
+      const showNotif = parsed.body.showPersistentNotification ? 1 : 0;
+      const policyAuditId = generateId('aud');
+      let policyBatch;
+      try {
+        policyBatch = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE devices
+             SET require_prompt_per_session = ?,
+                 show_persistent_notification = ?,
+                 allow_unattended_access = 0,
+                 updated_at = ?
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+          ).bind(reqPrompt, showNotif, nowIso, deviceId, auth.row.session_user_id),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'security', 'info', 'policyUpdated', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 AND require_prompt_per_session = ? AND show_persistent_notification = ?
+                 AND allow_unattended_access = 0 AND updated_at = ?
+             )`
+          ).bind(
+            policyAuditId,
+            auth.row.session_user_id,
+            deviceId,
+            'Updated device consent policy (unattended access remains disabled)',
+            auth.row.full_name,
+            nowIso,
+            deviceId,
+            auth.row.session_user_id,
+            reqPrompt,
+            showNotif,
+            nowIso
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 AND require_prompt_per_session = ? AND show_persistent_notification = ?
+                 AND allow_unattended_access = 0 AND updated_at = ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'policyUpdated'
+             )`,
+            [
+              deviceId,
+              auth.row.session_user_id,
+              reqPrompt,
+              showNotif,
+              nowIso,
+              policyAuditId,
+              auth.row.session_user_id,
+              deviceId,
+            ],
+            nowIso
+          ),
+        ]);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'POLICY_UPDATE_FAILED', 'Device policy update could not be recorded atomically.');
+        }
+        throw err;
       }
 
-      await writeAuditLog(
-        env,
-        auth.row.session_user_id,
-        'security',
-        'info',
-        'policyUpdated',
-        'Updated device consent policy (unattended access remains disabled)',
-        auth.row.full_name,
-        nowIso,
-        deviceId
-      );
+      if ((policyBatch[0]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+      }
+      if ((policyBatch[1]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 500, 'POLICY_UPDATE_FAILED', 'Device policy update could not be recorded atomically.');
+      }
 
       const updated = await loadSingleUserDevice(env, auth.row.session_user_id, deviceId, nowMs);
       return jsonResponse(request, env, updated, 200);
@@ -1735,39 +2430,222 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         );
       }
 
-      // Queue DISCONNECT command without falsely marking the phone disconnected
-      // before Android acknowledges execution (or stops heartbeating).
-      let command;
+      // Queue DISCONNECT command + both mandatory audit events atomically without falsely
+      // marking the phone disconnected before Android acknowledges execution (or stops heartbeating).
+      const discPayloadJson = JSON.stringify({ reason: 'owner_requested' });
+      await expireStaleCommands(
+        env,
+        { deviceId, userId: auth.row.session_user_id, deviceName: owned.name },
+        nowIso
+      );
+
+      let discCommandRow: DeviceCommandRow | null = await findActiveCommand(env, {
+        userId: auth.row.session_user_id,
+        deviceId,
+        commandType: 'DISCONNECT',
+        payloadJson: discPayloadJson,
+        nowIso,
+      });
+
       try {
-        command = await enqueueDeviceCommand(env, {
-          userId: auth.row.session_user_id,
-          deviceId,
-          deviceName: owned.name,
-          commandType: 'DISCONNECT',
-          payload: { reason: 'owner_requested' },
-          actor: auth.row.full_name,
-          nowMs,
-          nowIso,
-        });
+        if (discCommandRow) {
+          const reqAuditId = generateId('aud');
+          const dupDiscBatch = await env.DB.batch([
+            env.DB.prepare(
+              `INSERT INTO audit_logs (
+                 id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+               )
+               SELECT ?, ?, ?, 'connection', 'warning', 'disconnectRequested', ?, ?, ?
+               WHERE EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )
+               AND EXISTS (
+                 SELECT 1 FROM device_commands
+                 WHERE id = ? AND device_id = ? AND user_id = ?
+                   AND status IN ('pending', 'delivered') AND expires_at > ?
+               )`
+            ).bind(
+              reqAuditId,
+              auth.row.session_user_id,
+              deviceId,
+              `Owner requested disconnect via command (${discCommandRow.id}); awaiting Android acknowledgement`,
+              auth.row.full_name,
+              nowIso,
+              deviceId,
+              auth.row.session_user_id,
+              discCommandRow.id,
+              deviceId,
+              auth.row.session_user_id,
+              nowIso
+            ),
+            buildBatchRollbackAssertion(
+              env.DB,
+              `EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )
+               AND EXISTS (
+                 SELECT 1 FROM device_commands
+                 WHERE id = ? AND device_id = ? AND user_id = ?
+                   AND status IN ('pending', 'delivered') AND expires_at > ?
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM audit_logs
+                 WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'disconnectRequested'
+               )`,
+              [
+                deviceId,
+                auth.row.session_user_id,
+                discCommandRow.id,
+                deviceId,
+                auth.row.session_user_id,
+                nowIso,
+                reqAuditId,
+                auth.row.session_user_id,
+                deviceId,
+              ],
+              nowIso
+            ),
+          ]);
+          if ((dupDiscBatch[0]?.meta?.changes ?? 0) !== 1) {
+            discCommandRow = null;
+          }
+        }
+
+        if (!discCommandRow) {
+          const commandId = generateId('cmd');
+          const cmdAuditId = generateId('aud');
+          const reqAuditId = generateId('aud');
+          const expiresAt = new Date(nowMs + COMMAND_TTL_MS).toISOString();
+          const [cmdInsert, cmdQueuedAudit] = buildCommandEnqueueStatements(env, {
+            commandId,
+            auditId: cmdAuditId,
+            userId: auth.row.session_user_id,
+            deviceId,
+            commandType: 'DISCONNECT',
+            payloadJson: discPayloadJson,
+            actor: auth.row.full_name,
+            nowIso,
+            expiresAt,
+          });
+
+          try {
+            const discBatch = await env.DB.batch([
+              cmdInsert,
+              cmdQueuedAudit,
+              env.DB.prepare(
+                `INSERT INTO audit_logs (
+                   id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+                 )
+                 SELECT ?, ?, ?, 'connection', 'warning', 'disconnectRequested', ?, ?, ?
+                 WHERE EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )`
+              ).bind(
+                reqAuditId,
+                auth.row.session_user_id,
+                deviceId,
+                `Owner requested disconnect via command (${commandId}); awaiting Android acknowledgement`,
+                auth.row.full_name,
+                nowIso,
+                commandId,
+                deviceId,
+                auth.row.session_user_id,
+                deviceId,
+                auth.row.session_user_id
+              ),
+              buildBatchRollbackAssertion(
+                env.DB,
+                `EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                 )
+                 AND (
+                   NOT EXISTS (
+                     SELECT 1 FROM audit_logs
+                     WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'commandQueued'
+                   )
+                   OR NOT EXISTS (
+                     SELECT 1 FROM audit_logs
+                     WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'disconnectRequested'
+                   )
+                 )`,
+                [
+                  commandId,
+                  deviceId,
+                  auth.row.session_user_id,
+                  cmdAuditId,
+                  auth.row.session_user_id,
+                  deviceId,
+                  reqAuditId,
+                  auth.row.session_user_id,
+                  deviceId,
+                ],
+                nowIso
+              ),
+            ]);
+            if ((discBatch[0]?.meta?.changes ?? 0) === 1) {
+              discCommandRow = await env.DB.prepare(
+                `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
+              )
+                .bind(commandId, deviceId, auth.row.session_user_id)
+                .first<DeviceCommandRow>();
+            }
+          } catch (err) {
+            if (!isUniqueConstraintError(err)) {
+              throw err;
+            }
+          }
+        }
+
+        if (!discCommandRow) {
+          const raceExisting = await findActiveCommand(env, {
+            userId: auth.row.session_user_id,
+            deviceId,
+            commandType: 'DISCONNECT',
+            payloadJson: discPayloadJson,
+            nowIso,
+          });
+          if (raceExisting) {
+            discCommandRow = raceExisting;
+          } else {
+            const activeDevice = await env.DB.prepare(
+              `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+            )
+              .bind(deviceId, auth.row.session_user_id)
+              .first<{ id: string }>();
+            if (!activeDevice) {
+              return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+            }
+            return errorResponse(
+              request,
+              env,
+              500,
+              'DISCONNECT_REQUEST_FAILED',
+              'Disconnect request could not be queued atomically.'
+            );
+          }
+        }
       } catch (err) {
-        if (err instanceof Error && err.message === 'DEVICE_NOT_FOUND') {
-          return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(
+            request,
+            env,
+            500,
+            'DISCONNECT_REQUEST_FAILED',
+            'Disconnect request could not be queued atomically; no partial changes were committed.'
+          );
         }
         throw err;
       }
 
-      await writeAuditLog(
-        env,
-        auth.row.session_user_id,
-        'connection',
-        'warning',
-        'disconnectRequested',
-        `Owner requested disconnect via command (${command.id}); awaiting Android acknowledgement`,
-        auth.row.full_name,
-        nowIso,
-        deviceId
-      );
-
+      const command = mapCommandRow(discCommandRow);
       const updated = await loadSingleUserDevice(env, auth.row.session_user_id, deviceId, nowMs);
       return jsonResponse(request, env, { ...updated, command }, 200);
     }
@@ -1926,33 +2804,61 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       if (csrfError) return csrfError;
 
       const removeAuditId = generateId('aud');
-      const deleteBatch = await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE devices
-           SET revoked_at = ?, credential_hash = NULL, last_disconnected_at = ?, updated_at = ?
-           WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
-        ).bind(nowIso, nowIso, nowIso, deviceId, auth.row.session_user_id),
-        env.DB.prepare(
-          `INSERT INTO audit_logs (
-             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
-           )
-           SELECT ?, ?, ?, 'pairing', 'warning', 'deviceRemoved', ?, ?, ?
-           WHERE EXISTS (
-             SELECT 1 FROM devices
-             WHERE id = ? AND user_id = ? AND revoked_at = ?
-           )`
-        ).bind(
-          removeAuditId,
-          auth.row.session_user_id,
-          deviceId,
-          'Device removed and device credential revoked',
-          auth.row.full_name,
-          nowIso,
-          deviceId,
-          auth.row.session_user_id,
-          nowIso
-        ),
-      ]);
+      let deleteBatch;
+      try {
+        deleteBatch = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE devices
+             SET revoked_at = ?, credential_hash = NULL, last_disconnected_at = ?, updated_at = ?
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+          ).bind(nowIso, nowIso, nowIso, deviceId, auth.row.session_user_id),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+               id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+             )
+             SELECT ?, ?, ?, 'pairing', 'warning', 'deviceRemoved', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at = ?
+             )`
+          ).bind(
+            removeAuditId,
+            auth.row.session_user_id,
+            deviceId,
+            'Device removed and device credential revoked',
+            auth.row.full_name,
+            nowIso,
+            deviceId,
+            auth.row.session_user_id,
+            nowIso
+          ),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at = ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND device_id = ? AND event_key = 'deviceRemoved'
+             )`,
+            [
+              deviceId,
+              auth.row.session_user_id,
+              nowIso,
+              removeAuditId,
+              auth.row.session_user_id,
+              deviceId,
+            ],
+            nowIso
+          ),
+        ]);
+      } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'DEVICE_REMOVE_FAILED', 'Device removal could not be audited atomically.');
+        }
+        throw err;
+      }
 
       if ((deleteBatch[0]?.meta?.changes ?? 0) === 0) {
         return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
