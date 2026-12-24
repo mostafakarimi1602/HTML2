@@ -206,31 +206,69 @@ async function createSession(
   };
 }
 
-async function writeAuditLog(
+export type AuditCategory =
+  | 'pairing'
+  | 'connection'
+  | 'permission'
+  | 'security'
+  | 'account'
+  | 'billing';
+
+export async function writeAuditLog(
   env: Env,
   userId: string,
-  category: 'security' | 'account',
+  category: AuditCategory,
   severity: 'info' | 'warning' | 'critical',
   eventKey: string,
   detailText: string,
   actor: string,
-  nowIso: string
+  nowIso: string,
+  deviceId?: string | null
 ): Promise<void> {
+  if (deviceId) {
+    await env.DB.prepare(
+      `INSERT INTO audit_logs (id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        generateId('evt'),
+        userId,
+        deviceId,
+        category,
+        severity,
+        eventKey,
+        detailText.slice(0, 240),
+        actor.slice(0, 120),
+        nowIso
+      )
+      .run();
+    return;
+  }
+
   await env.DB.prepare(
     `INSERT INTO audit_logs (id, user_id, category, severity, event_key, detail_text, actor, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   )
-    .bind(generateId('evt'), userId, category, severity, eventKey, detailText.slice(0, 240), actor.slice(0, 120), nowIso)
+    .bind(
+      generateId('evt'),
+      userId,
+      category,
+      severity,
+      eventKey,
+      detailText.slice(0, 240),
+      actor.slice(0, 120),
+      nowIso
+    )
     .run();
 }
 
-interface AuthenticatedContext {
+export interface AuthenticatedContext {
   row: SessionJoinedRow;
   token: string;
   mode: 'bearer' | 'cookie';
 }
 
-async function authenticateRequest(
+export async function authenticateRequest(
   request: Request,
   env: Env,
   nowMs: number
@@ -281,7 +319,7 @@ async function authenticateRequest(
  * on all cookie-authenticated state-changing requests.
  * Bearer-authenticated Android requests are exempt.
  */
-async function requireCsrf(
+export async function requireCsrf(
   request: Request,
   env: Env,
   auth: AuthenticatedContext

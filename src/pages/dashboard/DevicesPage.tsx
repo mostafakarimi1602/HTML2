@@ -3,6 +3,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   Battery,
   BatteryCharging,
+  Check,
+  Copy,
   Plus,
   Search,
   ServerOff,
@@ -13,8 +15,8 @@ import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useToast } from '../../hooks/useToast';
 import { isUnavailableApiError } from '../../services/apiClient';
-import { deviceService } from '../../services/deviceService';
-import { formatNumber, formatRelativeTime } from '../../translations';
+import { deviceService, type PairingCodeResponse } from '../../services/deviceService';
+import { formatDateTime, formatNumber, formatRelativeTime } from '../../translations';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { StateLabel } from '../../components/ui/StateLabel';
@@ -35,6 +37,13 @@ export function DevicesPage() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
 
   const [pairOpen, setPairOpen] = useState(searchParams.get('action') === 'pair');
+  const [deviceNameHint, setDeviceNameHint] = useState('');
+  const [ownerLabelHint, setOwnerLabelHint] = useState('');
+  const [issuingCode, setIssuingCode] = useState(false);
+  const [issuedCode, setIssuedCode] = useState<PairingCodeResponse | null>(null);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [pairingUnavailable, setPairingUnavailable] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [deviceToRemove, setDeviceToRemove] = useState<ManagedDevice | null>(null);
   const [removing, setRemoving] = useState(false);
 
@@ -61,14 +70,61 @@ export function DevicesPage() {
   }, []);
 
   const openPairModal = () => {
+    setPairingError(null);
+    setPairingUnavailable(false);
+    setCopiedCode(false);
     setPairOpen(true);
   };
 
   const closePairModal = () => {
     setPairOpen(false);
+    setIssuedCode(null);
+    setPairingError(null);
+    setPairingUnavailable(false);
+    setCopiedCode(false);
+    setDeviceNameHint('');
+    setOwnerLabelHint('');
     if (searchParams.get('action') === 'pair') {
       searchParams.delete('action');
       setSearchParams(searchParams, { replace: true });
+    }
+  };
+
+  const handleIssuePairingCode = async () => {
+    setIssuingCode(true);
+    setPairingError(null);
+    setPairingUnavailable(false);
+    setCopiedCode(false);
+    const res = await deviceService.createPairingCode({
+      deviceNameHint: deviceNameHint.trim() || undefined,
+      ownerLabelHint: ownerLabelHint.trim() || undefined,
+    });
+    setIssuingCode(false);
+
+    if (res.ok && res.data) {
+      setIssuedCode(res.data);
+      return;
+    }
+
+    if (res.error?.code === 'RATE_LIMITED') {
+      setPairingError(t.devices.pairingRateLimited);
+    } else if (isUnavailableApiError(res.error?.code)) {
+      setPairingUnavailable(true);
+      setPairingError(t.devices.pairingUnavailableDesc);
+    } else {
+      setPairingError(t.devices.pairingCodeError);
+    }
+  };
+
+  const handleCopyPairingCode = async () => {
+    if (!issuedCode) return;
+    try {
+      await navigator.clipboard.writeText(issuedCode.pairingCode);
+      setCopiedCode(true);
+      showToast(t.devices.pairingCodeCopied, 'success');
+      window.setTimeout(() => setCopiedCode(false), 2500);
+    } catch {
+      showToast(t.common.actionFailed, 'error');
     }
   };
 
@@ -321,7 +377,7 @@ export function DevicesPage() {
         </Card>
       </div>
 
-      {/* Pairing unavailable notice modal */}
+      {/* Server-backed single-use pairing code modal */}
       <Modal
         open={pairOpen}
         onClose={closePairModal}
@@ -330,16 +386,91 @@ export function DevicesPage() {
         maxWidth="md"
       >
         <div className="space-y-5">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-2">
-            <p className="text-sm font-semibold text-slate-900 dark:text-white">
-              {t.devices.pairingUnavailableTitle}
-            </p>
-            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              {t.devices.pairingUnavailableDesc}
-            </p>
-          </div>
+          {issuedCode ? (
+            <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-4 space-y-3">
+              <p className="text-xs font-medium text-blue-800 dark:text-blue-300">
+                {t.devices.pairingCodeLabel}
+              </p>
+              <div className="flex items-center justify-between gap-3">
+                <code
+                  dir="ltr"
+                  className="font-mono text-xl sm:text-2xl font-semibold tracking-widest text-slate-900 dark:text-white select-all"
+                >
+                  {issuedCode.pairingCode}
+                </code>
+                <Button variant="outline" size="sm" onClick={handleCopyPairingCode}>
+                  {copiedCode ? (
+                    <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="h-4 w-4" />
+                  )}
+                  <span>{copiedCode ? t.common.copied : t.common.copy}</span>
+                </Button>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                {t.devices.pairingCodeExpiresAt}{' '}
+                <span className="font-medium text-slate-900 dark:text-slate-200">
+                  {formatDateTime(issuedCode.expiresAt, language)}
+                </span>
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {t.devices.pairingCodeHint}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="pair-device-name"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  {t.devices.pairingDeviceNameHintLabel} ({t.common.optional})
+                </label>
+                <input
+                  id="pair-device-name"
+                  type="text"
+                  maxLength={80}
+                  value={deviceNameHint}
+                  onChange={(e) => setDeviceNameHint(e.target.value)}
+                  placeholder={t.devices.pairingDeviceNameHintPlaceholder}
+                  className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
+                />
+              </div>
 
-          <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="pair-owner-label"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  {t.devices.pairingOwnerHintLabel} ({t.common.optional})
+                </label>
+                <input
+                  id="pair-owner-label"
+                  type="text"
+                  maxLength={80}
+                  value={ownerLabelHint}
+                  onChange={(e) => setOwnerLabelHint(e.target.value)}
+                  placeholder={t.devices.pairingOwnerHintPlaceholder}
+                  className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
+                />
+              </div>
+
+              {pairingError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 p-3.5 space-y-1">
+                  {pairingUnavailable && (
+                    <p className="text-xs font-semibold text-rose-800 dark:text-rose-300">
+                      {t.devices.pairingUnavailableTitle}
+                    </p>
+                  )}
+                  <p className="text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
+                    {pairingError}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-2 text-xs text-slate-600 dark:text-slate-400">
             <p className="font-semibold text-slate-800 dark:text-slate-200">
               {t.devices.pairingStepsTitle}
             </p>
@@ -348,12 +479,24 @@ export function DevicesPage() {
               <li>{t.devices.pairingStep2}</li>
               <li>{t.devices.pairingStep3}</li>
             </ol>
+            <p className="pt-1 text-slate-500 dark:text-slate-400 leading-relaxed">
+              {t.devices.pairingAndroidOnlyNote}
+            </p>
           </div>
 
-          <div className="flex justify-end pt-1">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
             <Button variant="outline" onClick={closePairModal}>
               {t.common.close}
             </Button>
+            {issuedCode ? (
+              <Button variant="outline" loading={issuingCode} onClick={handleIssuePairingCode}>
+                {t.devices.pairingGenerateAnother}
+              </Button>
+            ) : (
+              <Button loading={issuingCode} onClick={handleIssuePairingCode}>
+                {t.devices.generateCodeBtn}
+              </Button>
+            )}
           </div>
         </div>
       </Modal>

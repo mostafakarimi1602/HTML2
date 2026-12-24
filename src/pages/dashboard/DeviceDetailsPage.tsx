@@ -17,7 +17,6 @@ import {
   Smartphone,
   Users,
   WifiOff,
-  Wifi,
 } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
@@ -91,18 +90,12 @@ export function DeviceDetailsPage() {
     };
   }, [deviceId]);
 
-  const handleToggleConnection = async () => {
-    if (!device) return;
-    const nextStatus = device.status === 'online' ? 'offline' : 'online';
-    const res = await deviceService.setConnectionStatus(device.id, nextStatus);
+  const handleDisconnect = async () => {
+    if (!device || device.status !== 'online') return;
+    const res = await deviceService.disconnectDevice(device.id);
     if (res.ok && res.data) {
       setDevice(res.data);
-      showToast(
-        nextStatus === 'offline'
-          ? t.deviceDetails.disconnectSuccess
-          : t.deviceDetails.reconnectSuccess,
-        'info'
-      );
+      showToast(t.deviceDetails.disconnectSuccess, 'info');
     } else {
       showToast(t.common.actionFailed, 'error');
     }
@@ -345,19 +338,16 @@ export function DeviceDetailsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" onClick={handleToggleConnection}>
-                {device.status === 'online' ? (
-                  <>
-                    <WifiOff className="h-4 w-4" />
-                    <span>{t.deviceDetails.disconnectBtn}</span>
-                  </>
-                ) : (
-                  <>
-                    <Wifi className="h-4 w-4" />
-                    <span>{t.deviceDetails.reconnectBtn}</span>
-                  </>
-                )}
-              </Button>
+              {device.status === 'online' ? (
+                <Button variant="outline" size="sm" onClick={handleDisconnect}>
+                  <WifiOff className="h-4 w-4" />
+                  <span>{t.deviceDetails.disconnectBtn}</span>
+                </Button>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t.deviceDetails.offlineHeartbeatNote}
+                </p>
+              )}
             </div>
           </div>
         </div>

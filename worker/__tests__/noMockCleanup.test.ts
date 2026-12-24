@@ -221,8 +221,9 @@ test('English and Persian translation schemas have identical keys', () => {
   );
 });
 
-test('wrangler.jsonc preserves existing worker name and D1 database ID', () => {
+test('wrangler.jsonc preserves existing worker name and confirmed D1 database ID', () => {
   const wrangler = fs.readFileSync(path.join(ROOT, 'wrangler.jsonc'), 'utf8');
   assert.match(wrangler, /nexacontrol-web/);
-  assert.match(wrangler, /fa4edb1b-86a7-476a-91d2-f90a7d5cc57c/);
+  assert.match(wrangler, /ca9d6d7e-e463-465d-8a50-be56c2ef1fd3/);
+  assert.doesNotMatch(wrangler, /fa4edb1b-86a7-476a-91d2-f90a7d5cc57c/);
 });

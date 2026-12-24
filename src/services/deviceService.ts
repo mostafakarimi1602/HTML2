@@ -4,6 +4,13 @@ import { authService } from './authService';
 
 type ModifiableCapability = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
 
+export interface PairingCodeResponse {
+  pairingId: string;
+  pairingCode: string;
+  expiresAt: string;
+  ttlSeconds: number;
+}
+
 export const deviceService = {
   async listDevices(): Promise<ApiResult<ManagedDevice[]>> {
     return apiRequest<ManagedDevice[]>('/api/devices', {
@@ -19,6 +26,18 @@ export const deviceService = {
     });
   },
 
+  async createPairingCode(input?: {
+    deviceNameHint?: string;
+    ownerLabelHint?: string;
+  }): Promise<ApiResult<PairingCodeResponse>> {
+    return apiRequest<PairingCodeResponse>('/api/devices/pairing-codes', {
+      method: 'POST',
+      body: input ?? {},
+      credentials: 'include',
+      csrfToken: authService.getCsrfToken() ?? undefined,
+    });
+  },
+
   async removeDevice(id: string): Promise<ApiResult<ManagedDevice[]>> {
     return apiRequest<ManagedDevice[]>(`/api/devices/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -27,13 +46,10 @@ export const deviceService = {
     });
   },
 
-  async setConnectionStatus(
-    id: string,
-    status: 'online' | 'offline'
-  ): Promise<ApiResult<ManagedDevice>> {
+  async disconnectDevice(id: string): Promise<ApiResult<ManagedDevice>> {
     return apiRequest<ManagedDevice>(`/api/devices/${encodeURIComponent(id)}/connection`, {
       method: 'POST',
-      body: { status },
+      body: { status: 'offline' },
       credentials: 'include',
       csrfToken: authService.getCsrfToken() ?? undefined,
     });

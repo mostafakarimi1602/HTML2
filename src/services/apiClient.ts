@@ -92,6 +92,7 @@ export async function apiRequest<T>(
 export function isUnavailableApiError(code?: string): boolean {
   return (
     code === 'API_UNAVAILABLE' ||
+    code === 'BILLING_UNAVAILABLE' ||
     code === 'HTTP_404' ||
     code === 'HTTP_405' ||
     code === 'HTTP_501' ||

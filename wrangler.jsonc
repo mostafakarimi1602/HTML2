@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "nexacontrol-db",
-      "database_id": "fa4edb1b-86a7-476a-91d2-f90a7d5cc57c",
+      "database_id": "ca9d6d7e-e463-465d-8a50-be56c2ef1fd3",
       "migrations_dir": "migrations"
     }
   ]
