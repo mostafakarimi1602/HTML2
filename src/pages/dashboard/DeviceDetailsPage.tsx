@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -26,7 +26,7 @@ import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useToast } from '../../hooks/useToast';
 import { useVisibilityPolling } from '../../hooks/useVisibilityPolling';
-import { isUnavailableApiError } from '../../services/apiClient';
+import { isNotFoundApiError, isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
 import { formatDateTime, formatNumber } from '../../translations';
 import { Card } from '../../components/ui/Card';
@@ -50,7 +50,8 @@ const TAB_ORDER: { key: DeviceCapabilityKey; icon: typeof Smartphone }[] = [
 ];
 
 type ModifiableCapability = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
-type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
+type LoadState = 'loading' | 'ready' | 'notFound' | 'unavailable' | 'networkError' | 'error';
+const COMMAND_PAGE_SIZE = 30;
 
 export function DeviceDetailsPage() {
   const { deviceId } = useParams<{ deviceId: string }>();
@@ -60,14 +61,34 @@ export function DeviceDetailsPage() {
 
   const [device, setDevice] = useState<ManagedDevice | null>(null);
   const [commands, setCommands] = useState<DeviceCommand[]>([]);
+  const [commandsHasMore, setCommandsHasMore] = useState(false);
+  const [loadingMoreCommands, setLoadingMoreCommands] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState(false);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [activeTab, setActiveTab] = useState<DeviceCapabilityKey>('overview');
   const [removeOpen, setRemoveOpen] = useState(false);
 
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [togglingCap, setTogglingCap] = useState<ModifiableCapability | null>(null);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [removingDevice, setRemovingDevice] = useState(false);
+
   const [requirePrompt, setRequirePrompt] = useState(true);
   const [persistentNotif, setPersistentNotif] = useState(true);
+
+  const mountedRef = useRef(true);
+  const actionInFlightRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const loadedMoreRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const BackArrow = isRtl ? ArrowRight : ArrowLeft;
 
@@ -75,36 +96,50 @@ export function DeviceDetailsPage() {
     if (!cmd) return;
     setCommands((prev) => {
       const without = prev.filter((item) => item.id !== cmd.id);
-      return [cmd, ...without].slice(0, 30);
+      return [cmd, ...without];
     });
   }, []);
 
   useEffect(() => {
-    if (!deviceId) return;
+    if (!deviceId) {
+      setLoadState('notFound');
+      return;
+    }
     let active = true;
     setLoadState('loading');
     setRefreshError(false);
+    setCommandsHasMore(false);
+    loadedMoreRef.current = false;
 
-    Promise.all([
+    Promise.allSettled([
       deviceService.getDevice(deviceId),
-      deviceService.listDeviceCommands(deviceId, { limit: 30 }),
-    ]).then(([devRes, cmdRes]) => {
+      deviceService.listDeviceCommands(deviceId, { limit: COMMAND_PAGE_SIZE, offset: 0 }),
+    ]).then(([devSettled, cmdSettled]) => {
       if (!active) return;
-      if (devRes.ok && devRes.data) {
-        setDevice(devRes.data);
-        setRequirePrompt(devRes.data.consentPolicy.requirePromptPerSession);
-        setPersistentNotif(devRes.data.consentPolicy.showPersistentNotification);
-        if (cmdRes.ok && cmdRes.data) {
-          setCommands(cmdRes.data.commands);
+      if (devSettled.status === 'fulfilled' && devSettled.value.ok && devSettled.value.data) {
+        setDevice(devSettled.value.data);
+        setRequirePrompt(devSettled.value.data.consentPolicy.requirePromptPerSession);
+        setPersistentNotif(devSettled.value.data.consentPolicy.showPersistentNotification);
+        if (cmdSettled.status === 'fulfilled' && cmdSettled.value.ok && cmdSettled.value.data) {
+          setCommands(cmdSettled.value.data.commands);
+          setCommandsHasMore(cmdSettled.value.data.hasMore);
+        } else {
+          setCommands([]);
+          setCommandsHasMore(false);
+          setRefreshError(true);
         }
         setLastRefreshedAt(new Date().toISOString());
         setLoadState('ready');
       } else {
         setDevice(null);
         setCommands([]);
-        if (devRes.error?.code === 'NETWORK_ERROR') {
+        setCommandsHasMore(false);
+        const code = devSettled.status === 'fulfilled' ? devSettled.value.error?.code : 'NETWORK_ERROR';
+        if (code === 'NETWORK_ERROR') {
           setLoadState('networkError');
-        } else if (isUnavailableApiError(devRes.error?.code)) {
+        } else if (isNotFoundApiError(code)) {
+          setLoadState('notFound');
+        } else if (isUnavailableApiError(code)) {
           setLoadState('unavailable');
         } else {
           setLoadState('error');
@@ -117,24 +152,40 @@ export function DeviceDetailsPage() {
   }, [deviceId]);
 
   const refreshDetailsSilently = useCallback(async () => {
-    if (!deviceId) return;
-    const [devRes, cmdRes] = await Promise.all([
-      deviceService.getDevice(deviceId),
-      deviceService.listDeviceCommands(deviceId, { limit: 30 }),
-    ]);
+    if (!deviceId || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    try {
+      const [devSettled, cmdSettled] = await Promise.allSettled([
+        deviceService.getDevice(deviceId),
+        deviceService.listDeviceCommands(deviceId, { limit: COMMAND_PAGE_SIZE, offset: 0 }),
+      ]);
+      if (!mountedRef.current) return;
 
-    if (devRes.ok && devRes.data) {
-      setDevice(devRes.data);
-      if (cmdRes.ok && cmdRes.data) {
-        setCommands(cmdRes.data.commands);
-        setRefreshError(false);
+      if (devSettled.status === 'fulfilled' && devSettled.value.ok && devSettled.value.data) {
+        setDevice(devSettled.value.data);
+        if (cmdSettled.status === 'fulfilled' && cmdSettled.value.ok && cmdSettled.value.data) {
+          const fresh = cmdSettled.value.data.commands;
+          const serverHasMore = cmdSettled.value.data.hasMore;
+          const freshIds = new Set(fresh.map((c) => c.id));
+          setCommands((prev) => {
+            if (!loadedMoreRef.current) return fresh;
+            const older = prev.filter((c) => !freshIds.has(c.id));
+            return [...fresh, ...older];
+          });
+          setCommandsHasMore((prevMore) => (loadedMoreRef.current ? prevMore : serverHasMore));
+          setRefreshError(false);
+        } else {
+          setRefreshError(true);
+        }
+        setLastRefreshedAt(new Date().toISOString());
       } else {
         setRefreshError(true);
       }
-      setLastRefreshedAt(new Date().toISOString());
-    } else {
-      // Keep previously loaded valid state on transient failures.
+    } catch {
+      if (!mountedRef.current) return;
       setRefreshError(true);
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, [deviceId]);
 
@@ -144,56 +195,141 @@ export function DeviceDetailsPage() {
     onPoll: refreshDetailsSilently,
   });
 
-  const handleDisconnect = async () => {
-    if (!device) return;
-    const res = await deviceService.disconnectDevice(device.id);
-    if (res.ok && res.data) {
-      setDevice(res.data);
-      upsertCommand(res.data.command);
-      showToast(t.deviceDetails.disconnectSuccess, 'info');
-    } else {
+  const handleLoadMoreCommands = async () => {
+    if (!deviceId || loadingMoreRef.current || !commandsHasMore) return;
+    loadingMoreRef.current = true;
+    setLoadingMoreCommands(true);
+    try {
+      const res = await deviceService.listDeviceCommands(deviceId, {
+        limit: COMMAND_PAGE_SIZE,
+        offset: commands.length,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        loadedMoreRef.current = true;
+        setCommands((prev) => {
+          const existingIds = new Set(prev.map((c) => c.id));
+          const uniqueNext = res.data!.commands.filter((c) => !existingIds.has(c.id));
+          return [...prev, ...uniqueNext];
+        });
+        setCommandsHasMore(res.data.hasMore);
+      } else {
+        showToast(t.common.actionFailed, 'error');
+      }
+    } catch {
+      if (!mountedRef.current) return;
       showToast(t.common.actionFailed, 'error');
+    } finally {
+      loadingMoreRef.current = false;
+      if (mountedRef.current) {
+        setLoadingMoreCommands(false);
+      }
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (!device || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setDisconnecting(true);
+    try {
+      const res = await deviceService.disconnectDevice(device.id);
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevice(res.data);
+        upsertCommand(res.data.command);
+        showToast(t.deviceDetails.disconnectSuccess, 'info');
+      } else {
+        showToast(t.common.actionFailed, 'error');
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      showToast(t.common.actionFailed, 'error');
+    } finally {
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setDisconnecting(false);
+      }
     }
   };
 
   const handleToggleConsent = async (cap: ModifiableCapability, grant: boolean) => {
-    if (!device) return;
-    const res = await deviceService.toggleCapabilityConsent(device.id, cap, grant);
-    if (res.ok && res.data) {
-      setDevice(res.data);
-      upsertCommand(res.data.command);
-      showToast(
-        grant ? t.deviceDetails.consentRequestedToast : t.deviceDetails.consentRevokedToast,
-        'info'
-      );
-    } else {
+    if (!device || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setTogglingCap(cap);
+    try {
+      const res = await deviceService.toggleCapabilityConsent(device.id, cap, grant);
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevice(res.data);
+        upsertCommand(res.data.command);
+        showToast(
+          grant ? t.deviceDetails.consentRequestedToast : t.deviceDetails.consentRevokedToast,
+          'info'
+        );
+      } else {
+        showToast(t.common.actionFailed, 'error');
+      }
+    } catch {
+      if (!mountedRef.current) return;
       showToast(t.common.actionFailed, 'error');
+    } finally {
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setTogglingCap(null);
+      }
     }
   };
 
   const handleSavePolicy = async () => {
-    if (!device) return;
-    const res = await deviceService.updateConsentPolicy(device.id, {
-      requirePromptPerSession: requirePrompt,
-      showPersistentNotification: persistentNotif,
-    });
-    if (res.ok && res.data) {
-      setDevice(res.data);
-      showToast(t.deviceDetails.policies.policySaved, 'success');
-    } else {
+    if (!device || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setSavingPolicy(true);
+    try {
+      const res = await deviceService.updateConsentPolicy(device.id, {
+        requirePromptPerSession: requirePrompt,
+        showPersistentNotification: persistentNotif,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevice(res.data);
+        showToast(t.deviceDetails.policies.policySaved, 'success');
+      } else {
+        showToast(t.common.actionFailed, 'error');
+      }
+    } catch {
+      if (!mountedRef.current) return;
       showToast(t.common.actionFailed, 'error');
+    } finally {
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setSavingPolicy(false);
+      }
     }
   };
 
   const handleRemoveDevice = async () => {
-    if (!device) return;
-    const res = await deviceService.removeDevice(device.id);
-    if (res.ok) {
-      showToast(t.devices.removeSuccess, 'info');
-      navigate('/devices');
-    } else {
+    if (!device || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setRemovingDevice(true);
+    try {
+      const res = await deviceService.removeDevice(device.id);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        showToast(t.devices.removeSuccess, 'info');
+        navigate('/devices');
+      } else {
+        showToast(t.devices.removeFailed, 'error');
+        setRemoveOpen(false);
+      }
+    } catch {
+      if (!mountedRef.current) return;
       showToast(t.devices.removeFailed, 'error');
       setRemoveOpen(false);
+    } finally {
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRemovingDevice(false);
+      }
     }
   };
 
@@ -213,12 +349,16 @@ export function DeviceDetailsPage() {
     const title =
       loadState === 'networkError'
         ? t.common.networkErrorTitle
-        : loadState === 'unavailable'
+        : loadState === 'notFound'
         ? t.deviceDetails.notFoundTitle
+        : loadState === 'unavailable'
+        ? t.devices.backendUnavailableTitle
         : t.common.loadErrorTitle;
     const description =
       loadState === 'networkError'
         ? t.common.networkErrorDesc
+        : loadState === 'notFound'
+        ? t.deviceDetails.notFoundDesc
         : loadState === 'unavailable'
         ? t.devices.backendUnavailableDesc
         : t.common.loadErrorDesc;
@@ -292,6 +432,9 @@ export function DeviceDetailsPage() {
   };
 
   const renderCommandDetails = (cmd: DeviceCommand): string => {
+    if (cmd.payloadInvalid || cmd.payload === null) {
+      return t.deviceDetails.commands.invalidPayload;
+    }
     if (cmd.status === 'failed' && cmd.errorCode) {
       return cmd.errorCode;
     }
@@ -312,21 +455,34 @@ export function DeviceDetailsPage() {
         if (cmd.result.appConsentGranted) {
           parts.push(t.deviceDetails.commands.resultLabels.appConsentGranted);
         }
+        if (cmd.result.sessionReady === true) {
+          parts.push(t.deviceDetails.commands.resultLabels.sessionReady);
+        } else if (cmd.result.sessionReady === false) {
+          parts.push(t.deviceDetails.commands.resultLabels.sessionNotReady);
+        } else {
+          parts.push(t.deviceDetails.commands.resultLabels.sessionReadyNotReported);
+        }
       } else if (cmd.commandType === 'REVOKE_CAPABILITY' && 'operationStopped' in cmd.result) {
         if (cmd.result.operationStopped) {
           parts.push(t.deviceDetails.commands.resultLabels.operationStopped);
         }
-        parts.push(
-          cmd.result.osPermissionRevoked
-            ? t.deviceDetails.commands.resultLabels.osPermissionRevoked
-            : t.deviceDetails.commands.resultLabels.osPermissionNotRevoked
-        );
+        if (cmd.result.osPermissionRevoked === true) {
+          parts.push(t.deviceDetails.commands.resultLabels.osPermissionRevoked);
+        } else if (cmd.result.osPermissionRevoked === false) {
+          parts.push(t.deviceDetails.commands.resultLabels.osPermissionNotRevoked);
+        } else {
+          parts.push(t.deviceDetails.commands.resultLabels.osPermissionNotReported);
+        }
       } else if (cmd.commandType === 'DISCONNECT' && 'sessionStopped' in cmd.result) {
         if (cmd.result.sessionStopped) {
           parts.push(t.deviceDetails.commands.resultLabels.sessionStopped);
         }
-        if (cmd.result.resourcesReleased) {
+        if (cmd.result.resourcesReleased === true) {
           parts.push(t.deviceDetails.commands.resultLabels.resourcesReleased);
+        } else if (cmd.result.resourcesReleased === false) {
+          parts.push(t.deviceDetails.commands.resultLabels.resourcesReleasedFalse);
+        } else {
+          parts.push(t.deviceDetails.commands.resultLabels.resourcesReleasedNotReported);
         }
       }
       return parts.join(' · ') || '—';
@@ -336,8 +492,11 @@ export function DeviceDetailsPage() {
 
   const formatCommandTarget = (cmd: DeviceCommand): string => {
     const typeLabel = t.deviceDetails.commands.types[cmd.commandType];
-    if ('capability' in cmd.payload) {
+    if (cmd.payload && 'capability' in cmd.payload) {
       return `${typeLabel} · ${t.deviceDetails.tabs[cmd.payload.capability]}`;
+    }
+    if (cmd.payloadInvalid || cmd.payload === null) {
+      return `${typeLabel} · ${t.deviceDetails.commands.invalidPayload}`;
     }
     return typeLabel;
   };
@@ -347,7 +506,7 @@ export function DeviceDetailsPage() {
     const TabMeta = TAB_ORDER.find((item) => item.key === capKey)!;
     const Icon = TabMeta.icon;
     const latestCmd = commands.find(
-      (cmd) => 'capability' in cmd.payload && cmd.payload.capability === capKey
+      (cmd) => cmd.payload !== null && 'capability' in cmd.payload && cmd.payload.capability === capKey
     );
 
     return (
@@ -370,14 +529,18 @@ export function DeviceDetailsPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => handleToggleConsent(capKey, false)}
+                  loading={togglingCap === capKey}
+                  disabled={togglingCap !== null}
+                  onClick={() => void handleToggleConsent(capKey, false)}
                 >
                   {t.deviceDetails.revokeConsentBtn}
                 </Button>
               ) : (
                 <Button
                   size="sm"
-                  onClick={() => handleToggleConsent(capKey, true)}
+                  loading={togglingCap === capKey}
+                  disabled={togglingCap !== null}
+                  onClick={() => void handleToggleConsent(capKey, true)}
                 >
                   {t.deviceDetails.requestConsentBtn}
                 </Button>
@@ -516,7 +679,13 @@ export function DeviceDetailsPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               {device.status === 'online' ? (
-                <Button variant="outline" size="sm" onClick={handleDisconnect}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={disconnecting}
+                  disabled={disconnecting}
+                  onClick={() => void handleDisconnect()}
+                >
                   <WifiOff className="h-4 w-4" />
                   <span>{t.deviceDetails.disconnectBtn}</span>
                 </Button>
@@ -699,52 +868,73 @@ export function DeviceDetailsPage() {
                   </p>
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                        <th className="py-3 px-6 text-start font-medium">
-                          {t.deviceDetails.commands.columns.command}
-                        </th>
-                        <th className="py-3 px-4 text-start font-medium">
-                          {t.deviceDetails.commands.columns.status}
-                        </th>
-                        <th className="py-3 px-4 text-start font-medium hidden sm:table-cell">
-                          {t.deviceDetails.commands.columns.attempts}
-                        </th>
-                        <th className="py-3 px-4 text-start font-medium hidden md:table-cell">
-                          {t.deviceDetails.commands.columns.created}
-                        </th>
-                        <th className="py-3 px-6 text-start font-medium hidden lg:table-cell">
-                          {t.deviceDetails.commands.columns.details}
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                      {commands.map((cmd) => (
-                        <tr key={cmd.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                          <td className="py-3.5 px-6">
-                            <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white">
-                              {formatCommandTarget(cmd)}
-                            </p>
-                            <p className="font-mono text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
-                              {cmd.id}
-                            </p>
-                          </td>
-                          <td className="py-3.5 px-4">{renderCommandStatus(cmd)}</td>
-                          <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 tabular-nums hidden sm:table-cell">
-                            {formatNumber(cmd.attemptCount, language)}
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap hidden md:table-cell">
-                            {formatDateTime(cmd.createdAt, language)}
-                          </td>
-                          <td className="py-3.5 px-6 text-xs text-slate-600 dark:text-slate-400 max-w-xs hidden lg:table-cell">
-                            {renderCommandDetails(cmd)}
-                          </td>
+                <div className="space-y-0">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                          <th className="py-3 px-6 text-start font-medium">
+                            {t.deviceDetails.commands.columns.command}
+                          </th>
+                          <th className="py-3 px-4 text-start font-medium">
+                            {t.deviceDetails.commands.columns.status}
+                          </th>
+                          <th className="py-3 px-4 text-start font-medium hidden sm:table-cell">
+                            {t.deviceDetails.commands.columns.attempts}
+                          </th>
+                          <th className="py-3 px-4 text-start font-medium hidden md:table-cell">
+                            {t.deviceDetails.commands.columns.created}
+                          </th>
+                          <th className="py-3 px-6 text-start font-medium hidden lg:table-cell">
+                            {t.deviceDetails.commands.columns.details}
+                          </th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {commands.map((cmd) => (
+                          <tr key={cmd.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                            <td className="py-3.5 px-6">
+                              <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white">
+                                {formatCommandTarget(cmd)}
+                              </p>
+                              <p className="font-mono text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
+                                {cmd.id}
+                              </p>
+                            </td>
+                            <td className="py-3.5 px-4">{renderCommandStatus(cmd)}</td>
+                            <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 tabular-nums hidden sm:table-cell">
+                              {formatNumber(cmd.attemptCount, language)}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap hidden md:table-cell">
+                              {formatDateTime(cmd.createdAt, language)}
+                            </td>
+                            <td className="py-3.5 px-6 text-xs text-slate-600 dark:text-slate-400 max-w-xs hidden lg:table-cell">
+                              {renderCommandDetails(cmd)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {commandsHasMore && (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 px-6 py-3">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                        {t.deviceDetails.commands.showingCount.replace(
+                          '{count}',
+                          formatNumber(commands.length, language)
+                        )}
+                      </p>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        loading={loadingMoreCommands}
+                        disabled={loadingMoreCommands}
+                        onClick={() => void handleLoadMoreCommands()}
+                      >
+                        {t.deviceDetails.commands.loadMore}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
             </Card>
@@ -819,7 +1009,11 @@ export function DeviceDetailsPage() {
               </div>
 
               <div className="flex justify-end">
-                <Button onClick={handleSavePolicy}>
+                <Button
+                  loading={savingPolicy}
+                  disabled={savingPolicy}
+                  onClick={() => void handleSavePolicy()}
+                >
                   {t.deviceDetails.policies.savePolicyBtn}
                 </Button>
               </div>
@@ -858,10 +1052,15 @@ export function DeviceDetailsPage() {
             {t.devices.removeModalDesc}
           </p>
           <div className="flex justify-end gap-2.5">
-            <Button variant="outline" onClick={() => setRemoveOpen(false)}>
+            <Button variant="outline" disabled={removingDevice} onClick={() => setRemoveOpen(false)}>
               {t.common.cancel}
             </Button>
-            <Button variant="danger" onClick={handleRemoveDevice}>
+            <Button
+              variant="danger"
+              loading={removingDevice}
+              disabled={removingDevice}
+              onClick={() => void handleRemoveDevice()}
+            >
               {t.common.remove}
             </Button>
           </div>

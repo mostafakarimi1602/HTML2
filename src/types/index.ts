@@ -86,7 +86,8 @@ export interface DeviceCommand {
   id: string;
   deviceId: string;
   commandType: DeviceCommandType;
-  payload: DeviceCommandPayload;
+  payload: DeviceCommandPayload | null;
+  payloadInvalid?: boolean;
   status: DeviceCommandStatus;
   createdAt: string;
   expiresAt: string;

@@ -6,15 +6,16 @@ import type {
   DeviceCommandStatus,
   DeviceCommandType,
 } from '../src/types/index.ts';
-import { writeAuditLog, type AuditCategory } from './auth.ts';
+import { type AuditCategory } from './auth.ts';
 import { generateId } from './crypto.ts';
 import type { Env } from './env.ts';
 
 export type ModifiableCapabilityKey = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
 
 export const COMMAND_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const COMMAND_REDELIVERY_COOLDOWN_MS = 30 * 1000; // 30 seconds between re-deliveries
 export const MAX_COMMANDS_PER_HEARTBEAT = 10;
-export const MAX_DELIVERY_ATTEMPTS = 20;
+export const MAX_DELIVERY_ATTEMPTS = 25; // Covers the full 10-min TTL at 30s cooldown with margin
 export const DEFAULT_COMMAND_LIST_LIMIT = 30;
 export const MAX_COMMAND_LIST_LIMIT = 100;
 export const MAX_COMMAND_LIST_OFFSET = 10_000;
@@ -96,6 +97,11 @@ function commandAuditCategory(commandType: DeviceCommandType): AuditCategory {
   return commandType === 'DISCONNECT' ? 'connection' : 'permission';
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(message);
+}
+
 function parseSafeObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
@@ -130,19 +136,29 @@ export function buildSafePayload(
     return { capability: obj.capability as ModifiableCapabilityKey };
   }
   if (commandType === 'DISCONNECT') {
+    if (obj.reason !== 'owner_requested') {
+      return null;
+    }
     return { reason: 'owner_requested' };
   }
   return null;
 }
 
-export function mapCommandRow(row: DeviceCommandRow): DeviceCommand {
-  const rawPayload = parseSafeObject(row.payload_json);
-  const safePayload =
-    buildSafePayload(row.command_type, rawPayload) ??
-    (row.command_type === 'DISCONNECT'
-      ? { reason: 'owner_requested' }
-      : { capability: 'location' });
+/**
+ * Strictly parses a stored payload_json string from device_commands.
+ * Fails closed: returns null whenever JSON is malformed or violates the command schema.
+ */
+export function parseStoredCommandPayload(
+  commandType: DeviceCommandType,
+  rawPayloadJson: string
+): DeviceCommandPayload | null {
+  const obj = parseSafeObject(rawPayloadJson);
+  if (!obj) return null;
+  return buildSafePayload(commandType, obj);
+}
 
+export function mapCommandRow(row: DeviceCommandRow): DeviceCommand {
+  const safePayload = parseStoredCommandPayload(row.command_type, row.payload_json);
   const parsedResult = parseSafeObject(row.result_json) as DeviceCommandResult | null;
 
   return {
@@ -150,6 +166,7 @@ export function mapCommandRow(row: DeviceCommandRow): DeviceCommand {
     deviceId: row.device_id,
     commandType: row.command_type,
     payload: safePayload,
+    ...(safePayload === null ? { payloadInvalid: true } : {}),
     status: row.status,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
@@ -164,8 +181,8 @@ export function mapCommandRow(row: DeviceCommandRow): DeviceCommand {
 }
 
 /**
- * Marks expired pending/delivered commands as `expired` and writes exactly one
- * audit log per transition using a conditional UPDATE.
+ * Marks expired pending/delivered commands as `expired` and writes at most one
+ * `commandExpired` audit log per command atomically inside env.DB.batch.
  */
 export async function expireStaleCommands(
   env: Env,
@@ -186,29 +203,48 @@ export async function expireStaleCommands(
 
   let expiredCount = 0;
   for (const row of stale.results || []) {
-    const res = await env.DB.prepare(
-      `UPDATE device_commands
-       SET status = 'expired', completed_at = ?, updated_at = ?
-       WHERE id = ? AND device_id = ? AND user_id = ?
-         AND status IN ('pending', 'delivered')
-         AND expires_at <= ?`
-    )
-      .bind(nowIso, nowIso, row.id, scope.deviceId, scope.userId, nowIso)
-      .run();
-
-    if ((res.meta?.changes ?? 0) === 1) {
-      expiredCount += 1;
-      await writeAuditLog(
-        env,
+    const auditId = generateId('aud');
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE device_commands
+         SET status = 'expired', completed_at = ?, updated_at = ?
+         WHERE id = ? AND device_id = ? AND user_id = ?
+           AND status IN ('pending', 'delivered')
+           AND expires_at <= ?`
+      ).bind(nowIso, nowIso, row.id, scope.deviceId, scope.userId, nowIso),
+      env.DB.prepare(
+        `INSERT INTO audit_logs (
+           id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+         )
+         SELECT ?, ?, ?, ?, 'warning', 'commandExpired', ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM device_commands
+           WHERE id = ? AND device_id = ? AND user_id = ? AND status = 'expired'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_logs
+           WHERE user_id = ? AND device_id = ? AND event_key = 'commandExpired'
+             AND instr(detail_text, '(' || ? || ')') > 0
+         )`
+      ).bind(
+        auditId,
         scope.userId,
+        scope.deviceId,
         commandAuditCategory(row.command_type),
-        'warning',
-        'commandExpired',
         `Command ${row.command_type} (${row.id}) expired without execution acknowledgement`,
         scope.deviceName,
         nowIso,
-        scope.deviceId
-      );
+        row.id,
+        scope.deviceId,
+        scope.userId,
+        scope.userId,
+        scope.deviceId,
+        row.id
+      ),
+    ]);
+
+    if ((results[0]?.meta?.changes ?? 0) === 1) {
+      expiredCount += 1;
     }
   }
 
@@ -216,9 +252,10 @@ export async function expireStaleCommands(
 }
 
 /**
- * Enqueues a validated durable command for the target device.
- * If an identical active (pending/delivered, non-expired) command already exists,
- * returns it without creating a duplicate row or audit event.
+ * Enqueues a validated durable command for an active (non-revoked) device.
+ * Uses conditional SQL inside env.DB.batch plus migration 0007's partial unique
+ * index so concurrent requests never create duplicate active commands or duplicate
+ * `commandQueued` audit logs.
  */
 export async function enqueueDeviceCommand(
   env: Env,
@@ -246,78 +283,141 @@ export async function enqueueDeviceCommand(
     input.nowIso
   );
 
-  // De-duplicate active identical commands so repeated clicks or retries never flood the queue.
-  const existing = await env.DB.prepare(
-    `SELECT * FROM device_commands
-     WHERE device_id = ? AND user_id = ?
-       AND command_type = ? AND payload_json = ?
-       AND status IN ('pending', 'delivered')
-       AND expires_at > ?
-     ORDER BY created_at DESC
-     LIMIT 1`
-  )
-    .bind(input.deviceId, input.userId, input.commandType, payloadJson, input.nowIso)
-    .first<DeviceCommandRow>();
+  const findExistingActive = () =>
+    env.DB.prepare(
+      `SELECT * FROM device_commands
+       WHERE device_id = ? AND user_id = ?
+         AND command_type = ? AND payload_json = ?
+         AND status IN ('pending', 'delivered')
+         AND expires_at > ?
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`
+    )
+      .bind(input.deviceId, input.userId, input.commandType, payloadJson, input.nowIso)
+      .first<DeviceCommandRow>();
 
+  const existing = await findExistingActive();
   if (existing) {
     return mapCommandRow(existing);
   }
 
   const commandId = generateId('cmd');
+  const auditId = generateId('aud');
   const expiresAt = new Date(input.nowMs + COMMAND_TTL_MS).toISOString();
 
-  await env.DB.prepare(
-    `INSERT INTO device_commands (
-      id, device_id, user_id, command_type, payload_json, status,
-      created_at, expires_at, delivered_at, acknowledged_at, completed_at,
-      result_json, error_code, attempt_count, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?)`
-  )
-    .bind(
-      commandId,
-      input.deviceId,
-      input.userId,
-      input.commandType,
-      payloadJson,
-      input.nowIso,
-      expiresAt,
-      input.nowIso
-    )
-    .run();
+  try {
+    const batchResults = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO device_commands (
+          id, device_id, user_id, command_type, payload_json, status,
+          created_at, expires_at, delivered_at, acknowledged_at, completed_at,
+          result_json, error_code, attempt_count, updated_at
+        )
+        SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?
+        WHERE EXISTS (
+          SELECT 1 FROM devices
+          WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM device_commands
+          WHERE device_id = ? AND user_id = ?
+            AND command_type = ? AND payload_json = ?
+            AND status IN ('pending', 'delivered')
+            AND expires_at > ?
+        )`
+      ).bind(
+        commandId,
+        input.deviceId,
+        input.userId,
+        input.commandType,
+        payloadJson,
+        input.nowIso,
+        expiresAt,
+        input.nowIso,
+        input.deviceId,
+        input.userId,
+        input.deviceId,
+        input.userId,
+        input.commandType,
+        payloadJson,
+        input.nowIso
+      ),
+      env.DB.prepare(
+        `INSERT INTO audit_logs (
+          id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+        )
+        SELECT ?, ?, ?, ?, 'info', 'commandQueued', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM device_commands
+          WHERE id = ? AND device_id = ? AND user_id = ?
+        )`
+      ).bind(
+        auditId,
+        input.userId,
+        input.deviceId,
+        commandAuditCategory(input.commandType),
+        `Queued ${input.commandType} command (${commandId})`,
+        input.actor,
+        input.nowIso,
+        commandId,
+        input.deviceId,
+        input.userId
+      ),
+    ]);
 
-  await writeAuditLog(
-    env,
-    input.userId,
-    commandAuditCategory(input.commandType),
-    'info',
-    'commandQueued',
-    `Queued ${input.commandType} command (${commandId})`,
-    input.actor,
-    input.nowIso,
-    input.deviceId
-  );
-
-  const inserted = await env.DB.prepare(
-    `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
-  )
-    .bind(commandId, input.deviceId, input.userId)
-    .first<DeviceCommandRow>();
-
-  if (!inserted) {
-    throw new Error('COMMAND_INSERT_FAILED');
+    if ((batchResults[0]?.meta?.changes ?? 0) === 1) {
+      if ((batchResults[1]?.meta?.changes ?? 0) !== 1) {
+        throw new Error('COMMAND_AUDIT_INSERT_FAILED');
+      }
+      const inserted = await env.DB.prepare(
+        `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
+      )
+        .bind(commandId, input.deviceId, input.userId)
+        .first<DeviceCommandRow>();
+      if (!inserted) {
+        throw new Error('COMMAND_INSERT_FAILED');
+      }
+      return mapCommandRow(inserted);
+    }
+  } catch (err) {
+    if (!isUniqueConstraintError(err)) {
+      throw err;
+    }
   }
-  return mapCommandRow(inserted);
+
+  // Concurrent enqueue inserted the identical active command first — return it cleanly.
+  const raceExisting = await findExistingActive();
+  if (raceExisting) {
+    return mapCommandRow(raceExisting);
+  }
+
+  // If no active command exists, check whether the device was concurrently revoked.
+  const activeDevice = await env.DB.prepare(
+    `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+  )
+    .bind(input.deviceId, input.userId)
+    .first<{ id: string }>();
+  if (!activeDevice) {
+    throw new Error('DEVICE_NOT_FOUND');
+  }
+
+  throw new Error('COMMAND_INSERT_FAILED');
 }
 
 /**
- * Atomically delivers up to MAX_COMMANDS_PER_HEARTBEAT active commands to the
- * authenticated device. Never marks commands succeeded and logs first delivery
- * exactly once even under concurrent heartbeats.
+ * Atomically delivers up to MAX_COMMANDS_PER_HEARTBEAT active commands to an
+ * active (non-revoked) authenticated device using at-least-once semantics:
+ * - First transition pending -> delivered logs `commandDelivered` once atomically.
+ * - Re-delivery only triggers after COMMAND_REDELIVERY_COOLDOWN_MS so frequent
+ *   heartbeats do not prematurely exhaust MAX_DELIVERY_ATTEMPTS.
+ * - Corrupted stored payloads fail closed: never synthesized or delivered;
+ *   marked `failed` with `INVALID_COMMAND_STATE` and a safe diagnostic audit log.
  */
 export async function deliverPendingCommands(
   env: Env,
   device: { id: string; userId: string; name: string },
-  nowIso: string
+  nowIso: string,
+  nowMs: number = Date.parse(nowIso)
 ): Promise<HeartbeatCommandItem[]> {
   await expireStaleCommands(
     env,
@@ -325,52 +425,160 @@ export async function deliverPendingCommands(
     nowIso
   );
 
+  const redeliveryCutoffIso = new Date(nowMs - COMMAND_REDELIVERY_COOLDOWN_MS).toISOString();
+
   const candidates = await env.DB.prepare(
     `SELECT * FROM device_commands
      WHERE device_id = ? AND user_id = ?
        AND status IN ('pending', 'delivered')
        AND expires_at > ?
        AND attempt_count < ?
+       AND EXISTS (
+         SELECT 1 FROM devices
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+       )
      ORDER BY created_at ASC, rowid ASC
      LIMIT ?`
   )
-    .bind(device.id, device.userId, nowIso, MAX_DELIVERY_ATTEMPTS, MAX_COMMANDS_PER_HEARTBEAT)
+    .bind(
+      device.id,
+      device.userId,
+      nowIso,
+      MAX_DELIVERY_ATTEMPTS,
+      device.id,
+      device.userId,
+      MAX_COMMANDS_PER_HEARTBEAT
+    )
     .all<DeviceCommandRow>();
 
   const delivered: HeartbeatCommandItem[] = [];
 
   for (const row of candidates.results || []) {
-    // Step 1: Try atomic first-time transition pending -> delivered.
-    const firstDelivery = await env.DB.prepare(
-      `UPDATE device_commands
-       SET status = 'delivered',
-           delivered_at = ?,
-           attempt_count = attempt_count + 1,
-           updated_at = ?
-       WHERE id = ? AND device_id = ? AND user_id = ?
-         AND status = 'pending'
-         AND expires_at > ?
-         AND attempt_count < ?`
-    )
-      .bind(nowIso, nowIso, row.id, device.id, device.userId, nowIso, MAX_DELIVERY_ATTEMPTS)
-      .run();
+    const safePayload = parseStoredCommandPayload(row.command_type, row.payload_json);
+    if (!safePayload) {
+      // Fail closed: block delivery and mark the corrupted command failed safely
+      // without exposing raw stored payload data or secrets.
+      const auditId = generateId('aud');
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE device_commands
+           SET status = 'failed',
+               error_code = 'INVALID_COMMAND_STATE',
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ? AND device_id = ? AND user_id = ?
+             AND status IN ('pending', 'delivered')
+             AND EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+             )`
+        ).bind(nowIso, nowIso, row.id, device.id, device.userId, device.id, device.userId),
+        env.DB.prepare(
+          `INSERT INTO audit_logs (
+             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+           )
+           SELECT ?, ?, ?, ?, 'warning', 'commandFailed', ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM device_commands
+             WHERE id = ? AND device_id = ? AND user_id = ?
+               AND status = 'failed' AND error_code = 'INVALID_COMMAND_STATE'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ? AND device_id = ? AND event_key = 'commandFailed'
+               AND instr(detail_text, '(' || ? || ')') > 0
+           )`
+        ).bind(
+          auditId,
+          device.userId,
+          device.id,
+          commandAuditCategory(row.command_type),
+          `Command ${row.command_type} (${row.id}) blocked due to invalid stored payload`,
+          device.name,
+          nowIso,
+          row.id,
+          device.id,
+          device.userId,
+          device.userId,
+          device.id,
+          row.id
+        ),
+      ]);
+      continue;
+    }
 
-    let claimOk = false;
-    if ((firstDelivery.meta?.changes ?? 0) === 1) {
-      claimOk = true;
-      await writeAuditLog(
-        env,
+    // Step 1: Atomic first-time transition pending -> delivered with single audit log.
+    const auditId = generateId('aud');
+    const firstResults = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE device_commands
+         SET status = 'delivered',
+             delivered_at = ?,
+             attempt_count = attempt_count + 1,
+             updated_at = ?
+         WHERE id = ? AND device_id = ? AND user_id = ?
+           AND status = 'pending'
+           AND expires_at > ?
+           AND attempt_count < ?
+           AND EXISTS (
+             SELECT 1 FROM devices
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+           )`
+      ).bind(
+        nowIso,
+        nowIso,
+        row.id,
+        device.id,
         device.userId,
+        nowIso,
+        MAX_DELIVERY_ATTEMPTS,
+        device.id,
+        device.userId
+      ),
+      env.DB.prepare(
+        `INSERT INTO audit_logs (
+           id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+         )
+         SELECT ?, ?, ?, ?, 'info', 'commandDelivered', ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM device_commands
+           WHERE id = ? AND device_id = ? AND user_id = ?
+             AND status = 'delivered' AND attempt_count = 1
+         )
+         AND EXISTS (
+           SELECT 1 FROM devices
+           WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_logs
+           WHERE user_id = ? AND device_id = ? AND event_key = 'commandDelivered'
+             AND instr(detail_text, '(' || ? || ')') > 0
+         )`
+      ).bind(
+        auditId,
+        device.userId,
+        device.id,
         commandAuditCategory(row.command_type),
-        'info',
-        'commandDelivered',
         `Delivered ${row.command_type} command (${row.id}) to device heartbeat`,
         device.name,
         nowIso,
-        device.id
-      );
+        row.id,
+        device.id,
+        device.userId,
+        device.id,
+        device.userId,
+        device.userId,
+        device.id,
+        row.id
+      ),
+    ]);
+
+    let claimOk = false;
+    if ((firstResults[0]?.meta?.changes ?? 0) === 1) {
+      claimOk = true;
     } else {
-      // Step 2: Idempotent re-delivery for already-delivered, still-active commands.
+      // Step 2: At-least-once re-delivery only after the cooldown window has elapsed,
+      // preventing frequent heartbeats or concurrent ticks from exhausting retry budget.
       const redelivery = await env.DB.prepare(
         `UPDATE device_commands
          SET attempt_count = attempt_count + 1,
@@ -378,9 +586,24 @@ export async function deliverPendingCommands(
          WHERE id = ? AND device_id = ? AND user_id = ?
            AND status = 'delivered'
            AND expires_at > ?
-           AND attempt_count < ?`
+           AND attempt_count < ?
+           AND updated_at <= ?
+           AND EXISTS (
+             SELECT 1 FROM devices
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+           )`
       )
-        .bind(nowIso, row.id, device.id, device.userId, nowIso, MAX_DELIVERY_ATTEMPTS)
+        .bind(
+          nowIso,
+          row.id,
+          device.id,
+          device.userId,
+          nowIso,
+          MAX_DELIVERY_ATTEMPTS,
+          redeliveryCutoffIso,
+          device.id,
+          device.userId
+        )
         .run();
 
       claimOk = (redelivery.meta?.changes ?? 0) === 1;
@@ -388,13 +611,12 @@ export async function deliverPendingCommands(
 
     if (!claimOk) continue;
 
-    const mapped = mapCommandRow(row);
     delivered.push({
-      id: mapped.id,
-      commandType: mapped.commandType,
-      payload: mapped.payload,
-      createdAt: mapped.createdAt,
-      expiresAt: mapped.expiresAt,
+      id: row.id,
+      commandType: row.command_type,
+      payload: safePayload,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
     });
   }
 
@@ -416,8 +638,8 @@ export type AckValidationResult =
 
 /**
  * Strictly validates an Android command acknowledgement payload against the
- * stored command type. Rejects unknown keys/values, mismatched commandType,
- * arbitrary error codes, or success claims that lack required confirmation flags.
+ * stored command type. Preserves omitted optional boolean fields as undefined
+ * instead of silently coercing them to false.
  */
 export function validateAckPayload(
   commandType: DeviceCommandType,
@@ -451,7 +673,6 @@ export function validateAckPayload(
       };
     }
 
-    // Optional structured result on failure must still be a plain object if provided.
     if (body.result !== undefined && body.result !== null) {
       if (typeof body.result !== 'object' || Array.isArray(body.result)) {
         return {
@@ -536,7 +757,9 @@ export function validateAckPayload(
     }
     const sanitized: DeviceCommandResult = {
       operationStopped: true,
-      osPermissionRevoked: r.osPermissionRevoked === true,
+      ...(r.osPermissionRevoked !== undefined
+        ? { osPermissionRevoked: r.osPermissionRevoked }
+        : {}),
     };
     return { ok: true, status: 'succeeded', result: sanitized, errorCode: null };
   }

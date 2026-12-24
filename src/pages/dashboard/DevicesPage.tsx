@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Battery,
@@ -49,36 +49,69 @@ export function DevicesPage() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [deviceToRemove, setDeviceToRemove] = useState<ManagedDevice | null>(null);
   const [removing, setRemoving] = useState(false);
+  const loadInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const issuingRef = useRef(false);
+  const removingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadDevices = useCallback(async () => {
+    if (loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     setLoadState('loading');
     setRefreshError(false);
-    const res = await deviceService.listDevices();
-    if (res.ok && res.data) {
-      setDevices(res.data);
-      setLastRefreshedAt(new Date().toISOString());
-      setLoadState('ready');
-    } else {
-      setDevices([]);
-      if (res.error?.code === 'NETWORK_ERROR') {
-        setLoadState('networkError');
-      } else if (isUnavailableApiError(res.error?.code)) {
-        setLoadState('unavailable');
+    try {
+      const res = await deviceService.listDevices();
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevices(res.data);
+        setLastRefreshedAt(new Date().toISOString());
+        setLoadState('ready');
       } else {
-        setLoadState('error');
+        setDevices([]);
+        if (res.error?.code === 'NETWORK_ERROR') {
+          setLoadState('networkError');
+        } else if (isUnavailableApiError(res.error?.code)) {
+          setLoadState('unavailable');
+        } else {
+          setLoadState('error');
+        }
       }
+    } catch {
+      if (!mountedRef.current) return;
+      setDevices([]);
+      setLoadState('error');
+    } finally {
+      loadInFlightRef.current = false;
     }
   }, []);
 
   const refreshDevicesSilently = useCallback(async () => {
-    const res = await deviceService.listDevices();
-    if (res.ok && res.data) {
-      setDevices(res.data);
-      setLastRefreshedAt(new Date().toISOString());
-      setRefreshError(false);
-    } else {
-      // Preserve previously loaded valid data during transient network/server errors.
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    try {
+      const res = await deviceService.listDevices();
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevices(res.data);
+        setLastRefreshedAt(new Date().toISOString());
+        setRefreshError(false);
+      } else {
+        // Preserve previously loaded valid data during transient network/server errors.
+        setRefreshError(true);
+      }
+    } catch {
+      if (!mountedRef.current) return;
       setRefreshError(true);
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, []);
 
@@ -114,28 +147,40 @@ export function DevicesPage() {
   };
 
   const handleIssuePairingCode = async () => {
+    if (issuingRef.current) return;
+    issuingRef.current = true;
     setIssuingCode(true);
     setPairingError(null);
     setPairingUnavailable(false);
     setCopiedCode(false);
-    const res = await deviceService.createPairingCode({
-      deviceNameHint: deviceNameHint.trim() || undefined,
-      ownerLabelHint: ownerLabelHint.trim() || undefined,
-    });
-    setIssuingCode(false);
+    try {
+      const res = await deviceService.createPairingCode({
+        deviceNameHint: deviceNameHint.trim() || undefined,
+        ownerLabelHint: ownerLabelHint.trim() || undefined,
+      });
+      if (!mountedRef.current) return;
 
-    if (res.ok && res.data) {
-      setIssuedCode(res.data);
-      return;
-    }
+      if (res.ok && res.data) {
+        setIssuedCode(res.data);
+        return;
+      }
 
-    if (res.error?.code === 'RATE_LIMITED') {
-      setPairingError(t.devices.pairingRateLimited);
-    } else if (isUnavailableApiError(res.error?.code)) {
-      setPairingUnavailable(true);
-      setPairingError(t.devices.pairingUnavailableDesc);
-    } else {
+      if (res.error?.code === 'RATE_LIMITED') {
+        setPairingError(t.devices.pairingRateLimited);
+      } else if (isUnavailableApiError(res.error?.code)) {
+        setPairingUnavailable(true);
+        setPairingError(t.devices.pairingUnavailableDesc);
+      } else {
+        setPairingError(t.devices.pairingCodeError);
+      }
+    } catch {
+      if (!mountedRef.current) return;
       setPairingError(t.devices.pairingCodeError);
+    } finally {
+      issuingRef.current = false;
+      if (mountedRef.current) {
+        setIssuingCode(false);
+      }
     }
   };
 
@@ -152,17 +197,28 @@ export function DevicesPage() {
   };
 
   const confirmRemove = async () => {
-    if (!deviceToRemove) return;
+    if (!deviceToRemove || removingRef.current) return;
+    removingRef.current = true;
     setRemoving(true);
-    const res = await deviceService.removeDevice(deviceToRemove.id);
-    setRemoving(false);
-    if (res.ok && res.data) {
-      setDevices(res.data);
-      showToast(t.devices.removeSuccess, 'info');
-    } else {
+    try {
+      const res = await deviceService.removeDevice(deviceToRemove.id);
+      if (!mountedRef.current) return;
+      if (res.ok && res.data) {
+        setDevices(res.data);
+        showToast(t.devices.removeSuccess, 'info');
+      } else {
+        showToast(t.devices.removeFailed, 'error');
+      }
+    } catch {
+      if (!mountedRef.current) return;
       showToast(t.devices.removeFailed, 'error');
+    } finally {
+      removingRef.current = false;
+      if (mountedRef.current) {
+        setRemoving(false);
+        setDeviceToRemove(null);
+      }
     }
-    setDeviceToRemove(null);
   };
 
   const filtered = devices.filter((d) => {

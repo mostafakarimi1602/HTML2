@@ -57,6 +57,8 @@ export function useVisibilityPolling({
       inFlightRef.current = true;
       try {
         await onPollRef.current();
+      } catch {
+        // Swallow rejected polling callbacks so timers remain safe and no unhandled rejection escapes.
       } finally {
         inFlightRef.current = false;
         if (!cancelled) {

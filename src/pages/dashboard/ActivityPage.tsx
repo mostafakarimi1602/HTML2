@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Download, Search, ServerOff } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
@@ -21,10 +21,23 @@ export function ActivityPage() {
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string>('all');
+  const loadingRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  const loadActivities = () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadActivities = useCallback(async () => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     setLoadState('loading');
-    deviceService.listActivities().then((res) => {
+    try {
+      const res = await deviceService.listActivities();
+      if (!mountedRef.current) return;
       if (res.ok && res.data) {
         setEvents(res.data);
         setLoadState('ready');
@@ -38,12 +51,18 @@ export function ActivityPage() {
           setLoadState('error');
         }
       }
-    });
-  };
+    } catch {
+      if (!mountedRef.current) return;
+      setEvents([]);
+      setLoadState('error');
+    } finally {
+      loadingRef.current = false;
+    }
+  }, []);
 
   useEffect(() => {
-    loadActivities();
-  }, []);
+    void loadActivities();
+  }, [loadActivities]);
 
   const filtered = events.filter((ev) => {
     const catMatch = category === 'all' || ev.category === category;

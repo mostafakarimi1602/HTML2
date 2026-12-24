@@ -31,24 +31,26 @@ export function SubscriptionPage() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([billingService.getSubscription(), billingService.getInvoices()]).then(
-      ([subRes, invRes]) => {
+    Promise.allSettled([billingService.getSubscription(), billingService.getInvoices()]).then(
+      ([subSettled, invSettled]) => {
         if (!active) return;
-        if (subRes.ok && subRes.data) {
-          setSubscription(subRes.data);
-          setCycle(subRes.data.billingCycle);
+        if (subSettled.status === 'fulfilled' && subSettled.value.ok && subSettled.value.data) {
+          setSubscription(subSettled.value.data);
+          setCycle(subSettled.value.data.billingCycle);
           setSubState('ready');
         } else {
           setSubscription(null);
-          setSubState(classifyError(subRes.error?.code));
+          const code = subSettled.status === 'fulfilled' ? subSettled.value.error?.code : 'NETWORK_ERROR';
+          setSubState(classifyError(code));
         }
 
-        if (invRes.ok && invRes.data) {
-          setInvoices(invRes.data);
+        if (invSettled.status === 'fulfilled' && invSettled.value.ok && invSettled.value.data) {
+          setInvoices(invSettled.value.data);
           setInvState('ready');
         } else {
           setInvoices([]);
-          setInvState(classifyError(invRes.error?.code));
+          const code = invSettled.status === 'fulfilled' ? invSettled.value.error?.code : 'NETWORK_ERROR';
+          setInvState(classifyError(code));
         }
       }
     );

@@ -24,6 +24,7 @@ import {
   expireStaleCommands,
   isValidCommandStatus,
   mapCommandRow,
+  parseStoredCommandPayload,
   parseStrictNonNegativeInt,
   validateAckPayload,
   type DeviceCommandRow,
@@ -251,6 +252,8 @@ function createPairingCodeValue(): { formatted: string; normalized: string } {
   return { formatted, normalized };
 }
 
+// Fixed domain-separation prefixes prevent cross-purpose SHA-256 collisions.
+// Note: these are deterministic prefixes, NOT per-record random salts.
 async function hashPairingCode(normalizedCode: string): Promise<string> {
   return sha256Hex(`nexacontrol-pair-v1:${normalizedCode}`);
 }
@@ -447,7 +450,7 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         40
       );
 
-      await env.DB.prepare(
+      const hbUpdate = await env.DB.prepare(
         `UPDATE devices
          SET last_heartbeat_at = ?, battery_level = ?, is_charging = ?,
              connection_type = ?, app_client_version = ?, updated_at = ?
@@ -456,10 +459,15 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         .bind(nowIso, batteryLevel, isCharging, connectionType, appClientVersion, nowIso, device.id, device.user_id)
         .run();
 
+      if ((hbUpdate.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      }
+
       const commands = await deliverPendingCommands(
         env,
         { id: device.id, userId: device.user_id, name: device.name },
-        nowIso
+        nowIso,
+        nowMs
       );
 
       return jsonResponse(
@@ -488,12 +496,16 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
       }
 
-      await env.DB.prepare(
+      const discRes = await env.DB.prepare(
         `UPDATE devices SET last_disconnected_at = ?, updated_at = ?
          WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
       )
         .bind(nowIso, nowIso, device.id, device.user_id)
         .run();
+
+      if ((discRes.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      }
 
       await writeAuditLog(
         env,
@@ -547,11 +559,15 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           ? spec.readyNoteKey
           : spec.awaitNoteKey;
 
-      await env.DB.prepare(
+      const consentRes = await env.DB.prepare(
         `UPDATE device_capabilities
          SET status = ?, owner_consent_granted = ?, pending_request_at = NULL,
              last_checked_at = ?, note_key = ?, updated_at = ?
-         WHERE device_id = ? AND capability_key = ?`
+         WHERE device_id = ? AND capability_key = ?
+           AND EXISTS (
+             SELECT 1 FROM devices
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+           )`
       )
         .bind(
           reportedStatus,
@@ -560,9 +576,15 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           noteKey,
           nowIso,
           device.id,
-          capability
+          capability,
+          device.id,
+          device.user_id
         )
         .run();
+
+      if ((consentRes.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+      }
 
       await writeAuditLog(
         env,
@@ -671,6 +693,9 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       // Idempotent handling for repeated acknowledgements of completed commands.
       if (cmdRow.status === 'succeeded' || cmdRow.status === 'failed') {
         const updatedDevice = await loadSingleUserDevice(env, device.user_id, device.id, nowMs);
+        if (!updatedDevice) {
+          return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+        }
         return jsonResponse(
           request,
           env,
@@ -695,20 +720,65 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         );
       }
 
+      // Only delivered commands may be acknowledged.
+      if (cmdRow.status === 'pending') {
+        return errorResponse(
+          request,
+          env,
+          409,
+          'COMMAND_NOT_DELIVERED',
+          'Command must be delivered to the device before it can be acknowledged.'
+        );
+      }
+      if (cmdRow.status !== 'delivered') {
+        return errorResponse(
+          request,
+          env,
+          409,
+          'INVALID_COMMAND_STATE',
+          'Command cannot be acknowledged in its current state.'
+        );
+      }
+
+      // Fail closed if the stored command payload is invalid or corrupted.
+      const storedPayload = parseStoredCommandPayload(cmdRow.command_type, cmdRow.payload_json);
+      if (!storedPayload) {
+        return errorResponse(
+          request,
+          env,
+          409,
+          'INVALID_COMMAND_STATE',
+          'Command payload is invalid and cannot be acknowledged.'
+        );
+      }
+
       const resultJson = validation.result ? JSON.stringify(validation.result) : null;
-      const updateRes = await env.DB.prepare(
-        `UPDATE device_commands
-         SET status = ?,
-             acknowledged_at = COALESCE(acknowledged_at, ?),
-             completed_at = ?,
-             result_json = ?,
-             error_code = ?,
-             updated_at = ?
-         WHERE id = ? AND device_id = ? AND user_id = ?
-           AND status IN ('pending', 'delivered')
-           AND expires_at > ?`
-      )
-        .bind(
+      const auditCategory = cmdRow.command_type === 'DISCONNECT' ? 'connection' : 'permission';
+      const auditEventKey = validation.status === 'succeeded' ? 'commandSucceeded' : 'commandFailed';
+      const auditSeverity = validation.status === 'succeeded' ? 'info' : 'warning';
+      const auditDetail =
+        validation.status === 'succeeded'
+          ? `Device acknowledged ${cmdRow.command_type} (${commandId}) as succeeded`
+          : `Device reported ${cmdRow.command_type} (${commandId}) failed: ${validation.errorCode}`;
+      const auditId = generateId('aud');
+
+      const batchStatements = [
+        env.DB.prepare(
+          `UPDATE device_commands
+           SET status = ?,
+               acknowledged_at = COALESCE(acknowledged_at, ?),
+               completed_at = ?,
+               result_json = ?,
+               error_code = ?,
+               updated_at = ?
+           WHERE id = ? AND device_id = ? AND user_id = ?
+             AND status = 'delivered'
+             AND expires_at > ?
+             AND EXISTS (
+               SELECT 1 FROM devices
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+             )`
+        ).bind(
           validation.status,
           nowIso,
           nowIso,
@@ -718,11 +788,202 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           commandId,
           device.id,
           device.user_id,
-          nowIso
-        )
-        .run();
+          nowIso,
+          device.id,
+          device.user_id
+        ),
+      ];
 
-      if ((updateRes.meta?.changes ?? 0) === 0) {
+      let hasSideEffectStatement = false;
+      if (validation.status === 'succeeded') {
+        if (cmdRow.command_type === 'REQUEST_CAPABILITY' && 'capability' in storedPayload) {
+          const capKey = storedPayload.capability;
+          const spec = CAPABILITY_SPECS[capKey];
+          const r = validation.result as { appConsentGranted: boolean; osPermissionGranted: boolean };
+          const fullyApproved = r.appConsentGranted && r.osPermissionGranted;
+          hasSideEffectStatement = true;
+          batchStatements.push(
+            env.DB.prepare(
+              `UPDATE device_capabilities
+               SET status = ?,
+                   owner_consent_granted = ?,
+                   pending_request_at = NULL,
+                   last_checked_at = ?,
+                   note_key = ?,
+                   updated_at = ?
+               WHERE device_id = ? AND capability_key = ?
+                 AND EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                     AND status = 'succeeded' AND expires_at > ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM audit_logs
+                   WHERE user_id = ? AND device_id = ?
+                     AND event_key IN ('commandSucceeded', 'commandFailed')
+                     AND instr(detail_text, '(' || ? || ')') > 0
+                 )`
+            ).bind(
+              fullyApproved ? 'connected' : 'awaiting_permission',
+              fullyApproved ? 1 : 0,
+              nowIso,
+              fullyApproved ? spec.readyNoteKey : spec.awaitNoteKey,
+              nowIso,
+              device.id,
+              capKey,
+              commandId,
+              device.id,
+              device.user_id,
+              nowIso,
+              device.id,
+              device.user_id,
+              device.user_id,
+              device.id,
+              commandId
+            )
+          );
+        } else if (cmdRow.command_type === 'REVOKE_CAPABILITY' && 'capability' in storedPayload) {
+          const capKey = storedPayload.capability;
+          const spec = CAPABILITY_SPECS[capKey];
+          hasSideEffectStatement = true;
+          batchStatements.push(
+            env.DB.prepare(
+              `UPDATE device_capabilities
+               SET status = 'awaiting_permission',
+                   owner_consent_granted = 0,
+                   pending_request_at = NULL,
+                   last_checked_at = ?,
+                   note_key = ?,
+                   updated_at = ?
+               WHERE device_id = ? AND capability_key = ?
+                 AND EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                     AND status = 'succeeded' AND expires_at > ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM devices
+                   WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM audit_logs
+                   WHERE user_id = ? AND device_id = ?
+                     AND event_key IN ('commandSucceeded', 'commandFailed')
+                     AND instr(detail_text, '(' || ? || ')') > 0
+                 )`
+            ).bind(
+              nowIso,
+              spec.awaitNoteKey,
+              nowIso,
+              device.id,
+              capKey,
+              commandId,
+              device.id,
+              device.user_id,
+              nowIso,
+              device.id,
+              device.user_id,
+              device.user_id,
+              device.id,
+              commandId
+            )
+          );
+        } else if (cmdRow.command_type === 'DISCONNECT') {
+          hasSideEffectStatement = true;
+          batchStatements.push(
+            env.DB.prepare(
+              `UPDATE devices
+               SET last_disconnected_at = ?, updated_at = ?
+               WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM device_commands
+                   WHERE id = ? AND device_id = ? AND user_id = ?
+                     AND status = 'succeeded' AND expires_at > ?
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM audit_logs
+                   WHERE user_id = ? AND device_id = ?
+                     AND event_key IN ('commandSucceeded', 'commandFailed')
+                     AND instr(detail_text, '(' || ? || ')') > 0
+                 )`
+            ).bind(
+              nowIso,
+              nowIso,
+              device.id,
+              device.user_id,
+              commandId,
+              device.id,
+              device.user_id,
+              nowIso,
+              device.user_id,
+              device.id,
+              commandId
+            )
+          );
+        }
+      }
+
+      const auditStatementIndex = batchStatements.length;
+      batchStatements.push(
+        env.DB.prepare(
+          `INSERT INTO audit_logs (
+             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM device_commands
+             WHERE id = ? AND device_id = ? AND user_id = ?
+               AND status = ? AND expires_at > ?
+           )
+           AND EXISTS (
+             SELECT 1 FROM devices
+             WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ? AND device_id = ?
+               AND event_key IN ('commandSucceeded', 'commandFailed')
+               AND instr(detail_text, '(' || ? || ')') > 0
+           )`
+        ).bind(
+          auditId,
+          device.user_id,
+          device.id,
+          auditCategory,
+          auditSeverity,
+          auditEventKey,
+          auditDetail,
+          device.name,
+          nowIso,
+          commandId,
+          device.id,
+          device.user_id,
+          validation.status,
+          nowIso,
+          device.id,
+          device.user_id,
+          device.user_id,
+          device.id,
+          commandId
+        )
+      );
+
+      const batchResults = await env.DB.batch(batchStatements);
+
+      if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
+        const activeDevice = await env.DB.prepare(
+          `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+        )
+          .bind(device.id, device.user_id)
+          .first<{ id: string }>();
+        if (!activeDevice) {
+          return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+        }
+
         const reread = await env.DB.prepare(
           `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
         )
@@ -733,6 +994,9 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         }
         if (reread.status === 'succeeded' || reread.status === 'failed') {
           const updatedDevice = await loadSingleUserDevice(env, device.user_id, device.id, nowMs);
+          if (!updatedDevice) {
+            return errorResponse(request, env, 401, 'DEVICE_UNAUTHORIZED', 'Valid device credential is required.');
+          }
           return jsonResponse(
             request,
             env,
@@ -740,84 +1004,51 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
             200
           );
         }
+        if (reread.status === 'expired' || Date.parse(reread.expires_at) <= nowMs) {
+          return errorResponse(
+            request,
+            env,
+            409,
+            'COMMAND_EXPIRED',
+            'Command expired before acknowledgement and cannot be executed.'
+          );
+        }
+        if (reread.status === 'pending') {
+          return errorResponse(
+            request,
+            env,
+            409,
+            'COMMAND_NOT_DELIVERED',
+            'Command must be delivered to the device before it can be acknowledged.'
+          );
+        }
         return errorResponse(
           request,
           env,
           409,
-          'COMMAND_EXPIRED',
-          'Command expired before acknowledgement and cannot be executed.'
+          'INVALID_COMMAND_STATE',
+          'Command cannot be acknowledged in its current state.'
         );
       }
 
-      const mappedPayload = mapCommandRow(cmdRow).payload;
-
-      // Apply conservative state changes only after atomic success acknowledgement.
-      if (validation.status === 'succeeded') {
-        if (cmdRow.command_type === 'REQUEST_CAPABILITY' && 'capability' in mappedPayload) {
-          const capKey = mappedPayload.capability;
-          const spec = CAPABILITY_SPECS[capKey];
-          const r = validation.result as { appConsentGranted: boolean; osPermissionGranted: boolean };
-          const fullyApproved = r.appConsentGranted && r.osPermissionGranted;
-          await env.DB.prepare(
-            `UPDATE device_capabilities
-             SET status = ?,
-                 owner_consent_granted = ?,
-                 pending_request_at = NULL,
-                 last_checked_at = ?,
-                 note_key = ?,
-                 updated_at = ?
-             WHERE device_id = ? AND capability_key = ?`
-          )
-            .bind(
-              fullyApproved ? 'connected' : 'awaiting_permission',
-              fullyApproved ? 1 : 0,
-              nowIso,
-              fullyApproved ? spec.readyNoteKey : spec.awaitNoteKey,
-              nowIso,
-              device.id,
-              capKey
-            )
-            .run();
-        } else if (cmdRow.command_type === 'REVOKE_CAPABILITY' && 'capability' in mappedPayload) {
-          const capKey = mappedPayload.capability;
-          const spec = CAPABILITY_SPECS[capKey];
-          await env.DB.prepare(
-            `UPDATE device_capabilities
-             SET status = 'awaiting_permission',
-                 owner_consent_granted = 0,
-                 pending_request_at = NULL,
-                 last_checked_at = ?,
-                 note_key = ?,
-                 updated_at = ?
-             WHERE device_id = ? AND capability_key = ?`
-          )
-            .bind(nowIso, spec.awaitNoteKey, nowIso, device.id, capKey)
-            .run();
-        } else if (cmdRow.command_type === 'DISCONNECT') {
-          await env.DB.prepare(
-            `UPDATE devices
-             SET last_disconnected_at = ?, updated_at = ?
-             WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
-          )
-            .bind(nowIso, nowIso, device.id, device.user_id)
-            .run();
-        }
+      if (hasSideEffectStatement && (batchResults[1]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(
+          request,
+          env,
+          500,
+          'COMMAND_ACK_FAILED',
+          'Command acknowledgement could not apply device state update.'
+        );
       }
-
-      const auditCategory = cmdRow.command_type === 'DISCONNECT' ? 'connection' : 'permission';
-      await writeAuditLog(
-        env,
-        device.user_id,
-        auditCategory,
-        validation.status === 'succeeded' ? 'info' : 'warning',
-        validation.status === 'succeeded' ? 'commandSucceeded' : 'commandFailed',
-        validation.status === 'succeeded'
-          ? `Device acknowledged ${cmdRow.command_type} (${commandId}) as succeeded`
-          : `Device reported ${cmdRow.command_type} (${commandId}) failed: ${validation.errorCode}`,
-        device.name,
-        nowIso,
-        device.id
-      );
+      if ((batchResults[auditStatementIndex]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(
+          request,
+          env,
+          500,
+          'COMMAND_ACK_FAILED',
+          'Command acknowledgement could not record audit log.'
+        );
+      }
 
       const finalRow = await env.DB.prepare(
         `SELECT * FROM device_commands WHERE id = ? AND device_id = ? AND user_id = ?`
@@ -1052,6 +1283,7 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       const credentialHash = await hashDeviceCredential(rawDeviceCredential);
       const pairingRef = pairingRow.id;
 
+      const pairingAuditId = generateId('aud');
       const capabilityInserts = SUPPORTED_CAPABILITIES.map((capKey) => {
         const spec = CAPABILITY_SPECS[capKey];
         const status: CapabilityStatus = capKey === 'sms' ? 'unavailable' : 'awaiting_permission';
@@ -1121,23 +1353,57 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
            WHERE id = ? AND paired_device_id IS NULL AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)`
         ).bind(deviceId, pairingRow.id, deviceId, auth.row.session_user_id),
         ...capabilityInserts,
+        env.DB.prepare(
+          `INSERT INTO audit_logs (
+             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+           )
+           SELECT ?, ?, ?, 'pairing', 'info', 'devicePaired', ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND user_id = ?)`
+        ).bind(
+          pairingAuditId,
+          auth.row.session_user_id,
+          deviceId,
+          `Paired ${deviceName} (${model})`,
+          auth.row.full_name,
+          nowIso,
+          deviceId,
+          auth.row.session_user_id
+        ),
       ]);
 
-      if ((batchResults[0]?.meta?.changes ?? 0) === 0 || (batchResults[1]?.meta?.changes ?? 0) === 0) {
+      // Statement 0: pairing-code consumption. Zero rows means code already used/revoked/expired.
+      if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
         return errorResponse(request, env, 400, 'INVALID_PAIRING_CODE', 'Pairing code is invalid or expired.');
       }
 
-      await writeAuditLog(
-        env,
-        auth.row.session_user_id,
-        'pairing',
-        'info',
-        'devicePaired',
-        `Paired ${deviceName} (${model})`,
-        auth.row.full_name,
-        nowIso,
-        deviceId
-      );
+      const expectedBatchLength = 3 + capabilityInserts.length + 1;
+      let pairingBatchHealthy = batchResults.length === expectedBatchLength;
+      for (let i = 1; i < expectedBatchLength; i += 1) {
+        if ((batchResults[i]?.meta?.changes ?? 0) !== 1) {
+          pairingBatchHealthy = false;
+          break;
+        }
+      }
+
+      if (!pairingBatchHealthy) {
+        // Compensating guard: ensure a partially committed device credential can never authenticate.
+        if ((batchResults[1]?.meta?.changes ?? 0) === 1) {
+          await env.DB.prepare(
+            `UPDATE devices SET revoked_at = ?, credential_hash = NULL, updated_at = ?
+             WHERE id = ? AND user_id = ?`
+          )
+            .bind(nowIso, nowIso, deviceId, auth.row.session_user_id)
+            .run()
+            .catch(() => {});
+        }
+        return errorResponse(
+          request,
+          env,
+          500,
+          'PAIRING_FAILED',
+          'Device pairing could not be completed atomically. Please generate a new pairing code and try again.'
+        );
+      }
 
       const device = await loadSingleUserDevice(env, auth.row.session_user_id, deviceId, nowMs);
       return jsonResponse(
@@ -1212,79 +1478,100 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
 
       const spec = CAPABILITY_SPECS[capability];
       let command;
-      if (parsed.body.grant) {
-        // Website may only initiate a permission request; Android must confirm consent.
-        await env.DB.prepare(
-          `UPDATE device_capabilities
-           SET status = 'awaiting_permission',
-               owner_consent_granted = 0,
-               pending_request_at = ?,
-               note_key = ?,
-               updated_at = ?
-           WHERE device_id = ? AND capability_key = ?`
-        )
-          .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability)
-          .run();
+      try {
+        if (parsed.body.grant) {
+          // Website may only initiate a permission request; Android must confirm consent.
+          const capUpdate = await env.DB.prepare(
+            `UPDATE device_capabilities
+             SET status = 'awaiting_permission',
+                 owner_consent_granted = 0,
+                 pending_request_at = ?,
+                 note_key = ?,
+                 updated_at = ?
+             WHERE device_id = ? AND capability_key = ?
+               AND EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )`
+          )
+            .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability, deviceId, auth.row.session_user_id)
+            .run();
+          if ((capUpdate.meta?.changes ?? 0) !== 1) {
+            return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+          }
 
-        command = await enqueueDeviceCommand(env, {
-          userId: auth.row.session_user_id,
-          deviceId,
-          deviceName: owned.name,
-          commandType: 'REQUEST_CAPABILITY',
-          payload: { capability },
-          actor: auth.row.full_name,
-          nowMs,
-          nowIso,
-        });
+          command = await enqueueDeviceCommand(env, {
+            userId: auth.row.session_user_id,
+            deviceId,
+            deviceName: owned.name,
+            commandType: 'REQUEST_CAPABILITY',
+            payload: { capability },
+            actor: auth.row.full_name,
+            nowMs,
+            nowIso,
+          });
 
-        await writeAuditLog(
-          env,
-          auth.row.session_user_id,
-          'permission',
-          'info',
-          'permissionRequested',
-          `Requested ${capability} permission (awaiting Android confirmation)`,
-          auth.row.full_name,
-          nowIso,
-          deviceId
-        );
-      } else {
-        // Immediately mark backend state unauthorized and queue REVOKE_CAPABILITY for Android.
-        await env.DB.prepare(
-          `UPDATE device_capabilities
-           SET status = 'awaiting_permission',
-               owner_consent_granted = 0,
-               pending_request_at = NULL,
-               last_checked_at = ?,
-               note_key = ?,
-               updated_at = ?
-           WHERE device_id = ? AND capability_key = ?`
-        )
-          .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability)
-          .run();
+          await writeAuditLog(
+            env,
+            auth.row.session_user_id,
+            'permission',
+            'info',
+            'permissionRequested',
+            `Requested ${capability} permission (awaiting Android confirmation)`,
+            auth.row.full_name,
+            nowIso,
+            deviceId
+          );
+        } else {
+          // Immediately mark backend state unauthorized and queue REVOKE_CAPABILITY for Android.
+          const capUpdate = await env.DB.prepare(
+            `UPDATE device_capabilities
+             SET status = 'awaiting_permission',
+                 owner_consent_granted = 0,
+                 pending_request_at = NULL,
+                 last_checked_at = ?,
+                 note_key = ?,
+                 updated_at = ?
+             WHERE device_id = ? AND capability_key = ?
+               AND EXISTS (
+                 SELECT 1 FROM devices
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+               )`
+          )
+            .bind(nowIso, spec.awaitNoteKey, nowIso, deviceId, capability, deviceId, auth.row.session_user_id)
+            .run();
+          if ((capUpdate.meta?.changes ?? 0) !== 1) {
+            return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+          }
 
-        command = await enqueueDeviceCommand(env, {
-          userId: auth.row.session_user_id,
-          deviceId,
-          deviceName: owned.name,
-          commandType: 'REVOKE_CAPABILITY',
-          payload: { capability },
-          actor: auth.row.full_name,
-          nowMs,
-          nowIso,
-        });
+          command = await enqueueDeviceCommand(env, {
+            userId: auth.row.session_user_id,
+            deviceId,
+            deviceName: owned.name,
+            commandType: 'REVOKE_CAPABILITY',
+            payload: { capability },
+            actor: auth.row.full_name,
+            nowMs,
+            nowIso,
+          });
 
-        await writeAuditLog(
-          env,
-          auth.row.session_user_id,
-          'permission',
-          'warning',
-          'permissionRevoked',
-          `Revoked ${capability} backend authorization and queued REVOKE_CAPABILITY (${command.id})`,
-          auth.row.full_name,
-          nowIso,
-          deviceId
-        );
+          await writeAuditLog(
+            env,
+            auth.row.session_user_id,
+            'permission',
+            'warning',
+            'permissionRevoked',
+            `Revoked ${capability} backend authorization and queued REVOKE_CAPABILITY (${command.id})`,
+            auth.row.full_name,
+            nowIso,
+            deviceId
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'DEVICE_NOT_FOUND') {
+          return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+        }
+        throw err;
       }
 
       const updated = await loadSingleUserDevice(env, auth.row.session_user_id, deviceId, nowMs);
@@ -1342,7 +1629,7 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
         return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
       }
 
-      await env.DB.prepare(
+      const policyRes = await env.DB.prepare(
         `UPDATE devices
          SET require_prompt_per_session = ?,
              show_persistent_notification = ?,
@@ -1358,6 +1645,10 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
           auth.row.session_user_id
         )
         .run();
+
+      if ((policyRes.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+      }
 
       await writeAuditLog(
         env,
@@ -1446,16 +1737,24 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
 
       // Queue DISCONNECT command without falsely marking the phone disconnected
       // before Android acknowledges execution (or stops heartbeating).
-      const command = await enqueueDeviceCommand(env, {
-        userId: auth.row.session_user_id,
-        deviceId,
-        deviceName: owned.name,
-        commandType: 'DISCONNECT',
-        payload: { reason: 'owner_requested' },
-        actor: auth.row.full_name,
-        nowMs,
-        nowIso,
-      });
+      let command;
+      try {
+        command = await enqueueDeviceCommand(env, {
+          userId: auth.row.session_user_id,
+          deviceId,
+          deviceName: owned.name,
+          commandType: 'DISCONNECT',
+          payload: { reason: 'owner_requested' },
+          actor: auth.row.full_name,
+          nowMs,
+          nowIso,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'DEVICE_NOT_FOUND') {
+          return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
+        }
+        throw err;
+      }
 
       await writeAuditLog(
         env,
@@ -1626,29 +1925,41 @@ export function createDevicesHandler(options: DeviceHandlerOptions = {}) {
       const csrfError = await requireCsrf(request, env, auth);
       if (csrfError) return csrfError;
 
-      const result = await env.DB.prepare(
-        `UPDATE devices
-         SET revoked_at = ?, credential_hash = NULL, last_disconnected_at = ?, updated_at = ?
-         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
-      )
-        .bind(nowIso, nowIso, nowIso, deviceId, auth.row.session_user_id)
-        .run();
+      const removeAuditId = generateId('aud');
+      const deleteBatch = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE devices
+           SET revoked_at = ?, credential_hash = NULL, last_disconnected_at = ?, updated_at = ?
+           WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+        ).bind(nowIso, nowIso, nowIso, deviceId, auth.row.session_user_id),
+        env.DB.prepare(
+          `INSERT INTO audit_logs (
+             id, user_id, device_id, category, severity, event_key, detail_text, actor, created_at
+           )
+           SELECT ?, ?, ?, 'pairing', 'warning', 'deviceRemoved', ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM devices
+             WHERE id = ? AND user_id = ? AND revoked_at = ?
+           )`
+        ).bind(
+          removeAuditId,
+          auth.row.session_user_id,
+          deviceId,
+          'Device removed and device credential revoked',
+          auth.row.full_name,
+          nowIso,
+          deviceId,
+          auth.row.session_user_id,
+          nowIso
+        ),
+      ]);
 
-      if ((result.meta?.changes ?? 0) === 0) {
+      if ((deleteBatch[0]?.meta?.changes ?? 0) === 0) {
         return errorResponse(request, env, 404, 'DEVICE_NOT_FOUND', 'Device not found.');
       }
-
-      await writeAuditLog(
-        env,
-        auth.row.session_user_id,
-        'pairing',
-        'warning',
-        'deviceRemoved',
-        'Device removed and credentials revoked',
-        auth.row.full_name,
-        nowIso,
-        deviceId
-      );
+      if ((deleteBatch[1]?.meta?.changes ?? 0) !== 1) {
+        return errorResponse(request, env, 500, 'DEVICE_REMOVE_FAILED', 'Device removal could not be audited.');
+      }
 
       const remaining = await loadUserDevices(env, auth.row.session_user_id, nowMs);
       return jsonResponse(request, env, remaining, 200);

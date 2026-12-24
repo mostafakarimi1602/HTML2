@@ -93,9 +93,17 @@ export function isUnavailableApiError(code?: string): boolean {
   return (
     code === 'API_UNAVAILABLE' ||
     code === 'BILLING_UNAVAILABLE' ||
-    code === 'HTTP_404' ||
+    code === 'ENDPOINT_UNAVAILABLE' ||
     code === 'HTTP_405' ||
-    code === 'HTTP_501' ||
-    code === 'NOT_FOUND'
+    code === 'HTTP_501'
+  );
+}
+
+export function isNotFoundApiError(code?: string): boolean {
+  return (
+    code === 'HTTP_404' ||
+    code === 'NOT_FOUND' ||
+    code === 'DEVICE_NOT_FOUND' ||
+    code === 'COMMAND_NOT_FOUND'
   );
 }

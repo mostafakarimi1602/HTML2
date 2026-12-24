@@ -44,37 +44,42 @@ export function OverviewPage() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([
+
+    Promise.allSettled([
       deviceService.listDevices(),
       deviceService.listActivities(),
       billingService.getSubscription(),
-    ]).then(([devRes, actRes, subRes]) => {
+    ]).then(([devSettled, actSettled, subSettled]) => {
       if (!active) return;
 
-      if (devRes.ok && devRes.data) {
-        setDevices(devRes.data);
+      if (devSettled.status === 'fulfilled' && devSettled.value.ok && devSettled.value.data) {
+        setDevices(devSettled.value.data);
         setDevicesState('ready');
       } else {
         setDevices([]);
-        setDevicesState(classifyError(devRes.error?.code));
+        const code = devSettled.status === 'fulfilled' ? devSettled.value.error?.code : 'NETWORK_ERROR';
+        setDevicesState(classifyError(code));
       }
 
-      if (actRes.ok && actRes.data) {
-        setActivities(actRes.data);
+      if (actSettled.status === 'fulfilled' && actSettled.value.ok && actSettled.value.data) {
+        setActivities(actSettled.value.data);
         setActivitiesState('ready');
       } else {
         setActivities([]);
-        setActivitiesState(classifyError(actRes.error?.code));
+        const code = actSettled.status === 'fulfilled' ? actSettled.value.error?.code : 'NETWORK_ERROR';
+        setActivitiesState(classifyError(code));
       }
 
-      if (subRes.ok && subRes.data) {
-        setSubscription(subRes.data);
+      if (subSettled.status === 'fulfilled' && subSettled.value.ok && subSettled.value.data) {
+        setSubscription(subSettled.value.data);
         setSubscriptionState('ready');
       } else {
         setSubscription(null);
-        setSubscriptionState(classifyError(subRes.error?.code));
+        const code = subSettled.status === 'fulfilled' ? subSettled.value.error?.code : 'NETWORK_ERROR';
+        setSubscriptionState(classifyError(code));
       }
     });
+
     return () => {
       active = false;
     };
