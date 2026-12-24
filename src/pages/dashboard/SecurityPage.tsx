@@ -3,52 +3,48 @@ import { Cloud, Database, HardDrive, Lock, Radio, ShieldCheck, KeyRound, FileChe
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { APP_CONFIG } from '../../config/app';
 import { useLanguage } from '../../hooks/useLanguage';
-import { useAuth } from '../../hooks/useAuth';
 import { useToast } from '../../hooks/useToast';
 import { authService } from '../../services/authService';
-import { deviceService } from '../../services/deviceService';
 import { formatRelativeTime } from '../../translations';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
+import { SkeletonRow } from '../../components/ui/EmptyState';
 import type { ActiveSessionItem } from '../../types';
 
 export function SecurityPage() {
   const { t, language } = useLanguage();
-  const { user, updateProfile } = useAuth();
   const { showToast } = useToast();
 
   const [sessions, setSessions] = useState<ActiveSessionItem[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
     authService.getActiveSessions().then((res) => {
-      if (res.ok && res.data) setSessions(res.data);
+      if (!active) return;
+      if (res.ok && res.data) {
+        setSessions(res.data);
+        setSessionsError(null);
+      } else {
+        setSessions([]);
+        setSessionsError(res.error?.code || 'API_UNAVAILABLE');
+      }
+      setSessionsLoading(false);
     });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleRevoke = async (sessionId: string) => {
+    setRevokingId(sessionId);
     const res = await authService.revokeSession(sessionId);
+    setRevokingId(null);
     if (res.ok && res.data) {
       setSessions(res.data);
-      deviceService.logAccountEvent(
-        'sessionRevoked',
-        `Revoked session ${sessionId}`,
-        'security',
-        user?.fullName || 'Workspace Owner'
-      );
       showToast(t.security.revokeSuccess, 'info');
-    }
-  };
-
-  const handleToggle2FA = async () => {
-    if (!user) return;
-    const next = !user.twoFactorEnabled;
-    const ok = await updateProfile({
-      fullName: user.fullName,
-      organizationName: user.organizationName,
-      twoFactorEnabled: next,
-    });
-    if (ok) {
-      showToast(next ? t.security.twoFactorToggleOn : t.security.twoFactorToggleOff, 'success');
     } else {
       showToast(t.auth.errors.apiUnavailable, 'error');
     }
@@ -62,10 +58,10 @@ export function SecurityPage() {
   ];
 
   const infra = [
-    { icon: Cloud, name: APP_CONFIG.cloudflarePlan.compute, role: 'REST API & Static Assets' },
-    { icon: Database, name: APP_CONFIG.cloudflarePlan.database, role: 'Accounts, devices & audit logs' },
-    { icon: HardDrive, name: APP_CONFIG.cloudflarePlan.storage, role: 'Authorized files & shared media' },
-    { icon: Radio, name: APP_CONFIG.cloudflarePlan.realtime, role: 'Signed presence & WebSocket relay' },
+    { icon: Cloud, name: APP_CONFIG.cloudflarePlan.compute, role: t.security.infraCompute },
+    { icon: Database, name: APP_CONFIG.cloudflarePlan.database, role: t.security.infraDatabase },
+    { icon: HardDrive, name: APP_CONFIG.cloudflarePlan.storage, role: t.security.infraStorage },
+    { icon: Radio, name: APP_CONFIG.cloudflarePlan.realtime, role: t.security.infraRealtime },
   ];
 
   return (
@@ -113,13 +109,9 @@ export function SecurityPage() {
               {t.security.twoFactorDesc}
             </p>
           </div>
-          <Button
-            variant={user?.twoFactorEnabled ? 'outline' : 'primary'}
-            size="sm"
-            onClick={handleToggle2FA}
-          >
-            {user?.twoFactorEnabled ? t.security.twoFactorToggleOn : t.security.twoFactorToggleOff}
-          </Button>
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+            {t.common.notAvailableYet}
+          </span>
         </Card>
 
         <Card padding="none">
@@ -132,37 +124,55 @@ export function SecurityPage() {
             </p>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {sessions.map((sess) => (
-              <div
-                key={sess.id}
-                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4"
-              >
-                <div className="space-y-0.5">
-                  <p className="text-sm font-medium text-slate-900 dark:text-white">
-                    {sess.deviceLabel}
-                    {sess.isCurrent && (
-                      <span className="ms-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                        · {t.security.currentSessionLabel}
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {sess.browser} · {sess.locationLabel} ·{' '}
-                    <span className="font-mono">{sess.ipMasked}</span> ·{' '}
-                    {formatRelativeTime(sess.lastActiveAt, language)}
-                  </p>
-                </div>
-                {!sess.isCurrent && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleRevoke(sess.id)}
-                  >
-                    {t.security.revokeBtn}
-                  </Button>
-                )}
+            {sessionsLoading ? (
+              <>
+                <SkeletonRow />
+                <SkeletonRow />
+              </>
+            ) : sessionsError ? (
+              <div className="px-6 py-6 text-sm text-slate-600 dark:text-slate-400">
+                {sessionsError === 'NETWORK_ERROR'
+                  ? t.common.networkErrorDesc
+                  : t.security.sessionsLoadError}
               </div>
-            ))}
+            ) : sessions.length === 0 ? (
+              <div className="px-6 py-6 text-sm text-slate-500 dark:text-slate-400">
+                {t.security.sessionsEmpty}
+              </div>
+            ) : (
+              sessions.map((sess) => (
+                <div
+                  key={sess.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4"
+                >
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-medium text-slate-900 dark:text-white">
+                      {sess.deviceLabel}
+                      {sess.isCurrent && (
+                        <span className="ms-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                          · {t.security.currentSessionLabel}
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {sess.browser} · {sess.locationLabel} ·{' '}
+                      <span className="font-mono">{sess.ipMasked}</span> ·{' '}
+                      {formatRelativeTime(sess.lastActiveAt, language)}
+                    </p>
+                  </div>
+                  {!sess.isCurrent && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      loading={revokingId === sess.id}
+                      onClick={() => handleRevoke(sess.id)}
+                    >
+                      {t.security.revokeBtn}
+                    </Button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </Card>
 

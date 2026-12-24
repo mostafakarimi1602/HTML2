@@ -38,7 +38,7 @@ export function AuthLayout({ children }: { children: ReactNode }) {
         <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/20" />
         <div className="relative z-10 max-w-xl p-12 space-y-4">
           <p className="text-xs font-medium text-blue-300">
-            {t.meta.brand} · {t.meta.demoBadge}
+            {t.meta.brand}
           </p>
           <h2 className="text-3xl font-semibold tracking-tight text-white text-balance leading-tight">
             {t.auth.brandPitchTitle}

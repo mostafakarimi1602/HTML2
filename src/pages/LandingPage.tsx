@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -9,54 +9,25 @@ import {
   ShieldCheck,
   Eye,
   FileCheck2,
-  CheckCircle2,
 } from 'lucide-react';
 import { MarketingLayout } from '../layouts/MarketingLayout';
 import { APP_CONFIG } from '../config/app';
 import { useLanguage } from '../hooks/useLanguage';
-import { useToast } from '../hooks/useToast';
 import { billingService } from '../services/billingService';
 import { formatCurrencyUsd } from '../translations';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
-import { Input, Textarea } from '../components/ui/Input';
 import { SafeImage } from '../components/ui/SafeImage';
 import type { BillingCycle } from '../types';
 
 export function LandingPage() {
   const { t, language, isRtl } = useLanguage();
-  const { showToast } = useToast();
 
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
-  const [contactForm, setContactForm] = useState({
-    name: '',
-    email: '',
-    topic: 'general',
-    message: '',
-  });
-  const [contactErrors, setContactErrors] = useState<Record<string, string>>({});
-  const [contactSubmitted, setContactSubmitted] = useState(false);
 
   const ArrowIcon = isRtl ? ArrowLeft : ArrowRight;
   const plans = billingService.getPlans();
-
-  const handleContactSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const errs: Record<string, string> = {};
-    if (!contactForm.name.trim()) errs.name = t.auth.errors.requiredName;
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactForm.email.trim())) {
-      errs.email = t.auth.errors.invalidEmail;
-    }
-    if (contactForm.message.trim().length < 10) {
-      errs.message = language === 'fa' ? 'لطفاً حداقل ۱۰ کاراکتر بنویسید.' : 'Please enter at least 10 characters.';
-    }
-    setContactErrors(errs);
-    if (Object.keys(errs).length > 0) return;
-
-    setContactSubmitted(true);
-    showToast(t.landing.contactSuccessTitle, 'success');
-  };
 
   const features = [
     { title: t.landing.feature1Title, desc: t.landing.feature1Desc, span: 'lg:col-span-2' },
@@ -151,7 +122,7 @@ export function LandingPage() {
                 />
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/75 via-slate-950/25 to-transparent p-5 sm:p-6">
                   <p className="text-xs font-medium text-blue-200">
-                    {t.meta.brand} · {t.meta.demoBadge}
+                    {t.meta.brand}
                   </p>
                   <p className="mt-1 text-sm text-white/95 max-w-md">
                     {t.landing.introSubtitle}
@@ -305,7 +276,7 @@ export function LandingPage() {
                     {t.landing.introTitle}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    {t.meta.demoBanner}
+                    {t.landing.introSubtitle}
                   </p>
                   <Link to="/login" className="inline-block pt-1">
                     <Button size="sm">{t.landing.heroPrimaryCta}</Button>
@@ -497,79 +468,33 @@ export function LandingPage() {
             </div>
 
             <div className="lg:col-span-7">
-              <Card padding="lg">
-                {contactSubmitted ? (
-                  <div className="py-8 text-center space-y-3">
-                    <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-600 dark:text-emerald-400" />
-                    <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
-                      {t.landing.contactSuccessTitle}
-                    </h3>
-                    <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
-                      {t.landing.contactSuccessDesc}
+              <Card padding="lg" className="space-y-4">
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                    {t.landing.contactUnavailableTitle}
+                  </h3>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {t.landing.contactUnavailableDesc}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="space-y-1">
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      {t.landing.contactTopicSupport}
                     </p>
-                    <div className="pt-2">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setContactSubmitted(false);
-                          setContactForm({ name: '', email: '', topic: 'general', message: '' });
-                        }}
-                      >
-                        {t.common.retry}
-                      </Button>
-                    </div>
+                    <p className="font-mono text-xs text-slate-800 dark:text-slate-200">
+                      {APP_CONFIG.supportEmail}
+                    </p>
                   </div>
-                ) : (
-                  <form onSubmit={handleContactSubmit} className="space-y-4" noValidate>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <Input
-                        label={t.landing.contactName}
-                        value={contactForm.name}
-                        onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })}
-                        error={contactErrors.name}
-                        placeholder={t.auth.fullNamePlaceholder}
-                      />
-                      <Input
-                        label={t.landing.contactEmail}
-                        type="email"
-                        value={contactForm.email}
-                        onChange={(e) => setContactForm({ ...contactForm, email: e.target.value })}
-                        error={contactErrors.email}
-                        placeholder={t.auth.emailPlaceholder}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="contact-topic"
-                        className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-                      >
-                        {t.landing.contactTopic}
-                      </label>
-                      <select
-                        id="contact-topic"
-                        value={contactForm.topic}
-                        onChange={(e) => setContactForm({ ...contactForm, topic: e.target.value })}
-                        className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
-                      >
-                        <option value="general">{t.landing.contactTopicGeneral}</option>
-                        <option value="enterprise">{t.landing.contactTopicEnterprise}</option>
-                        <option value="security">{t.landing.contactTopicSecurity}</option>
-                        <option value="support">{t.landing.contactTopicSupport}</option>
-                      </select>
-                    </div>
-                    <Textarea
-                      label={t.landing.contactMessage}
-                      rows={4}
-                      value={contactForm.message}
-                      onChange={(e) => setContactForm({ ...contactForm, message: e.target.value })}
-                      error={contactErrors.message}
-                    />
-                    <div className="pt-1 flex justify-end">
-                      <Button type="submit">{t.landing.contactSend}</Button>
-                    </div>
-                  </form>
-                )}
+                  <div className="space-y-1">
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      {t.landing.contactTopicSecurity}
+                    </p>
+                    <p className="font-mono text-xs text-slate-800 dark:text-slate-200">
+                      {APP_CONFIG.securityEmail}
+                    </p>
+                  </div>
+                </div>
               </Card>
             </div>
           </div>

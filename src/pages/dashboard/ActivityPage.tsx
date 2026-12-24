@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Activity, Download, Search } from 'lucide-react';
+import { Activity, Download, Search, ServerOff } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useToast } from '../../hooks/useToast';
+import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
 import { formatDateTime } from '../../translations';
 import { Card } from '../../components/ui/Card';
@@ -10,25 +11,38 @@ import { Button } from '../../components/ui/Button';
 import { EmptyState, SkeletonRow } from '../../components/ui/EmptyState';
 import type { ActivityEvent } from '../../types';
 
+type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
+
 export function ActivityPage() {
   const { t, language } = useLanguage();
   const { showToast } = useToast();
 
   const [events, setEvents] = useState<ActivityEvent[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<LoadState>('loading');
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string>('all');
 
-  useEffect(() => {
-    let active = true;
+  const loadActivities = () => {
+    setLoadState('loading');
     deviceService.listActivities().then((res) => {
-      if (!active) return;
-      if (res.ok && res.data) setEvents(res.data);
-      setLoading(false);
+      if (res.ok && res.data) {
+        setEvents(res.data);
+        setLoadState('ready');
+      } else {
+        setEvents([]);
+        if (res.error?.code === 'NETWORK_ERROR') {
+          setLoadState('networkError');
+        } else if (isUnavailableApiError(res.error?.code)) {
+          setLoadState('unavailable');
+        } else {
+          setLoadState('error');
+        }
+      }
     });
-    return () => {
-      active = false;
-    };
+  };
+
+  useEffect(() => {
+    loadActivities();
   }, []);
 
   const filtered = events.filter((ev) => {
@@ -69,7 +83,11 @@ export function ActivityPage() {
               {t.activity.subtitle}
             </p>
           </div>
-          <Button variant="outline" onClick={handleExport} disabled={filtered.length === 0}>
+          <Button
+            variant="outline"
+            onClick={handleExport}
+            disabled={loadState !== 'ready' || filtered.length === 0}
+          >
             <Download className="h-4 w-4 shrink-0" />
             <span>{t.common.exportJson}</span>
           </Button>
@@ -81,17 +99,19 @@ export function ActivityPage() {
             <input
               type="search"
               value={query}
+              disabled={loadState !== 'ready'}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t.activity.searchPlaceholder}
-              className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
+              className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30 disabled:opacity-60"
             />
           </div>
 
           <select
             value={category}
+            disabled={loadState !== 'ready'}
             onChange={(e) => setCategory(e.target.value)}
             aria-label={t.common.filter}
-            className="h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
+            className="h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30 disabled:opacity-60"
           >
             <option value="all">{t.activity.allCategories}</option>
             {(Object.keys(t.activity.categories) as Array<keyof typeof t.activity.categories>).map(
@@ -105,11 +125,44 @@ export function ActivityPage() {
         </div>
 
         <Card padding="none">
-          {loading ? (
+          {loadState === 'loading' ? (
             <div>
               <SkeletonRow />
               <SkeletonRow />
               <SkeletonRow />
+            </div>
+          ) : loadState !== 'ready' ? (
+            <div className="p-8">
+              <EmptyState
+                icon={ServerOff}
+                title={
+                  loadState === 'networkError'
+                    ? t.common.networkErrorTitle
+                    : loadState === 'unavailable'
+                    ? t.activity.backendUnavailableTitle
+                    : t.common.loadErrorTitle
+                }
+                description={
+                  loadState === 'networkError'
+                    ? t.common.networkErrorDesc
+                    : loadState === 'unavailable'
+                    ? t.activity.backendUnavailableDesc
+                    : t.common.loadErrorDesc
+                }
+                action={
+                  <Button variant="outline" size="sm" onClick={loadActivities}>
+                    {t.common.retry}
+                  </Button>
+                }
+              />
+            </div>
+          ) : events.length === 0 ? (
+            <div className="p-8">
+              <EmptyState
+                icon={Activity}
+                title={t.activity.noEventsTitle}
+                description={t.activity.noEventsDesc}
+              />
             </div>
           ) : filtered.length === 0 ? (
             <div className="p-8">

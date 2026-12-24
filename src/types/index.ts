@@ -40,7 +40,6 @@ export interface ManagedDevice {
   connectionType: 'wifi' | 'cellular' | 'unknown';
   ownerLabel: string;
   pairingCodeUsed: string;
-  isDemo: boolean;
   consentPolicy: {
     requirePromptPerSession: boolean;
     showPersistentNotification: boolean;
@@ -59,19 +58,18 @@ export interface ActivityEvent {
   detailText: string;
   actor: string;
   timestamp: string;
-  isDemo: boolean;
 }
 
 export interface AuthUser {
   id: string;
   fullName: string;
   email: string;
-  registeredVia: 'android' | 'demo';
+  registeredVia: 'android';
   role: 'owner' | 'admin';
   organizationName: string;
   createdAt: string;
   twoFactorEnabled: boolean;
-  isDemo: boolean;
+  isDemo?: boolean;
 }
 
 export interface AuthSession {
@@ -115,7 +113,7 @@ export interface BillingInvoice {
   date: string;
   planName: string;
   amountUsd: number;
-  status: 'paid' | 'pending' | 'demo';
+  status: 'paid' | 'pending';
   referenceCode: string;
 }
 
@@ -123,7 +121,7 @@ export interface SubscriptionState {
   planId: PlanId;
   billingCycle: BillingCycle;
   renewsAt: string;
-  status: 'active' | 'trial' | 'demo';
+  status: 'active' | 'trial';
   updatedAt: string;
 }
 
@@ -134,5 +132,5 @@ export interface ApiResult<T> {
     code: string;
     message: string;
   };
-  source: 'mock' | 'api';
+  source: 'api';
 }

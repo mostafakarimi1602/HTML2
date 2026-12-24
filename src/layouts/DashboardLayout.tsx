@@ -4,7 +4,6 @@ import {
   Activity,
   CreditCard,
   HelpCircle,
-  Info,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -220,14 +219,6 @@ export function DashboardLayout({ children, pageTitle }: DashboardLayoutProps) {
             <ThemeToggle />
           </div>
         </header>
-
-        {/* Honest preview mode notice */}
-        <div className="border-b border-blue-200/70 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/30 px-4 sm:px-6 lg:px-8 py-2">
-          <div className="mx-auto max-w-7xl flex items-start sm:items-center gap-2 text-xs text-blue-900 dark:text-blue-200">
-            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 sm:mt-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-            <span>{t.meta.demoBanner}</span>
-          </div>
-        </div>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
           <div className="mx-auto max-w-7xl animate-surface-enter">{children}</div>

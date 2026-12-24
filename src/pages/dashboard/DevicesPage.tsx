@@ -1,59 +1,59 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Battery,
   BatteryCharging,
-  Check,
-  Copy,
   Plus,
-  QrCode,
   Search,
+  ServerOff,
   Smartphone,
   Trash2,
 } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
-import { useAuth } from '../../hooks/useAuth';
 import { useToast } from '../../hooks/useToast';
+import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
-import { generatePairingCode } from '../../services/mockAdapters';
 import { formatNumber, formatRelativeTime } from '../../translations';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
-import { Input } from '../../components/ui/Input';
 import { StateLabel } from '../../components/ui/StateLabel';
 import { Modal } from '../../components/ui/Modal';
 import { EmptyState, SkeletonRow } from '../../components/ui/EmptyState';
 import type { ManagedDevice } from '../../types';
 
+type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
+
 export function DevicesPage() {
   const { t, language } = useLanguage();
-  const { user } = useAuth();
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<LoadState>('loading');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
 
   const [pairOpen, setPairOpen] = useState(searchParams.get('action') === 'pair');
-  const [pairingCode, setPairingCode] = useState(() => generatePairingCode());
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newOwner, setNewOwner] = useState('');
-  const [newModel, setNewModel] = useState('Pixel 8');
-  const [newAndroid, setNewAndroid] = useState('Android 15');
-  const [pairError, setPairError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-
   const [deviceToRemove, setDeviceToRemove] = useState<ManagedDevice | null>(null);
+  const [removing, setRemoving] = useState(false);
 
   const loadDevices = async () => {
-    setLoading(true);
+    setLoadState('loading');
     const res = await deviceService.listDevices();
-    if (res.ok && res.data) setDevices(res.data);
-    setLoading(false);
+    if (res.ok && res.data) {
+      setDevices(res.data);
+      setLoadState('ready');
+    } else {
+      setDevices([]);
+      if (res.error?.code === 'NETWORK_ERROR') {
+        setLoadState('networkError');
+      } else if (isUnavailableApiError(res.error?.code)) {
+        setLoadState('unavailable');
+      } else {
+        setLoadState('error');
+      }
+    }
   };
 
   useEffect(() => {
@@ -61,10 +61,6 @@ export function DevicesPage() {
   }, []);
 
   const openPairModal = () => {
-    setPairingCode(generatePairingCode());
-    setNewName('');
-    setNewOwner(user?.fullName || '');
-    setPairError('');
     setPairOpen(true);
   };
 
@@ -76,49 +72,16 @@ export function DevicesPage() {
     }
   };
 
-  const handleCopyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(pairingCode);
-      setCopiedCode(true);
-      showToast(t.common.copied, 'info');
-      window.setTimeout(() => setCopiedCode(false), 1800);
-    } catch {
-      showToast(pairingCode, 'info');
-    }
-  };
-
-  const handlePairSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newName.trim()) {
-      setPairError(t.auth.errors.requiredName);
-      return;
-    }
-    setSubmitting(true);
-    const res = await deviceService.registerSampleDevice({
-      name: newName,
-      ownerLabel: newOwner || user?.fullName || 'Owner',
-      model: newModel,
-      androidVersion: newAndroid,
-      pairingCode,
-      actor: user?.fullName || 'Workspace Owner',
-    });
-    setSubmitting(false);
-    if (res.ok && res.data) {
-      setDevices((prev) => [res.data!, ...prev]);
-      showToast(t.devices.addSuccess, 'success');
-      closePairModal();
-    }
-  };
-
   const confirmRemove = async () => {
     if (!deviceToRemove) return;
-    const res = await deviceService.removeDevice(
-      deviceToRemove.id,
-      user?.fullName || 'Workspace Owner'
-    );
+    setRemoving(true);
+    const res = await deviceService.removeDevice(deviceToRemove.id);
+    setRemoving(false);
     if (res.ok && res.data) {
       setDevices(res.data);
       showToast(t.devices.removeSuccess, 'info');
+    } else {
+      showToast(t.devices.removeFailed, 'error');
     }
     setDeviceToRemove(null);
   };
@@ -161,8 +124,9 @@ export function DevicesPage() {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              disabled={loadState !== 'ready'}
               placeholder={t.devices.searchPlaceholder}
-              className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30"
+              className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/30 disabled:opacity-60"
             />
           </div>
 
@@ -171,8 +135,9 @@ export function DevicesPage() {
               <button
                 key={status}
                 type="button"
+                disabled={loadState !== 'ready'}
                 onClick={() => setStatusFilter(status)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-60 ${
                   statusFilter === status
                     ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -188,13 +153,38 @@ export function DevicesPage() {
           </div>
         </div>
 
-        {/* Device table or empty states */}
+        {/* Device table or honest states */}
         <Card padding="none">
-          {loading ? (
+          {loadState === 'loading' ? (
             <div>
               <SkeletonRow />
               <SkeletonRow />
               <SkeletonRow />
+            </div>
+          ) : loadState !== 'ready' ? (
+            <div className="p-8">
+              <EmptyState
+                icon={ServerOff}
+                title={
+                  loadState === 'networkError'
+                    ? t.common.networkErrorTitle
+                    : loadState === 'unavailable'
+                    ? t.devices.backendUnavailableTitle
+                    : t.common.loadErrorTitle
+                }
+                description={
+                  loadState === 'networkError'
+                    ? t.common.networkErrorDesc
+                    : loadState === 'unavailable'
+                    ? t.devices.backendUnavailableDesc
+                    : t.common.loadErrorDesc
+                }
+                action={
+                  <Button variant="outline" size="sm" onClick={loadDevices}>
+                    {t.common.retry}
+                  </Button>
+                }
+              />
             </div>
           ) : devices.length === 0 ? (
             <div className="p-8">
@@ -331,44 +321,22 @@ export function DevicesPage() {
         </Card>
       </div>
 
-      {/* Add / Pair device modal */}
+      {/* Pairing unavailable notice modal */}
       <Modal
         open={pairOpen}
         onClose={closePairModal}
         title={t.devices.pairModalTitle}
         subtitle={t.devices.pairModalSubtitle}
-        maxWidth="lg"
+        maxWidth="md"
       >
-        <div className="space-y-6">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 flex flex-col sm:flex-row items-center gap-5">
-            <div className="flex h-20 w-20 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 shrink-0">
-              <QrCode className="h-12 w-12" aria-hidden="true" />
-            </div>
-            <div className="flex-1 text-center sm:text-start space-y-1.5">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                {t.devices.pairingCodeLabel}
-              </p>
-              <div className="flex items-center justify-center sm:justify-start gap-2.5">
-                <span className="font-mono text-2xl font-semibold tracking-wider text-slate-900 dark:text-white tabular-nums">
-                  {pairingCode}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCopyCode}
-                  aria-label={t.common.copy}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  {copiedCode ? (
-                    <Check className="h-4 w-4 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {t.devices.pairingExpiryNote}
-              </p>
-            </div>
+        <div className="space-y-5">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-2">
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">
+              {t.devices.pairingUnavailableTitle}
+            </p>
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              {t.devices.pairingUnavailableDesc}
+            </p>
           </div>
 
           <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
@@ -382,49 +350,11 @@ export function DevicesPage() {
             </ol>
           </div>
 
-          <form onSubmit={handlePairSubmit} className="space-y-4 border-t border-slate-200 dark:border-slate-800 pt-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <Input
-                label={t.devices.deviceNameLabel}
-                placeholder={t.devices.deviceNamePlaceholder}
-                value={newName}
-                onChange={(e) => {
-                  setNewName(e.target.value);
-                  if (pairError) setPairError('');
-                }}
-                error={pairError}
-              />
-              <Input
-                label={t.devices.ownerLabel}
-                placeholder={t.devices.ownerPlaceholder}
-                value={newOwner}
-                onChange={(e) => setNewOwner(e.target.value)}
-              />
-              <Input
-                label={t.devices.modelLabel}
-                value={newModel}
-                onChange={(e) => setNewModel(e.target.value)}
-              />
-              <Input
-                label={t.devices.androidVersionLabel}
-                value={newAndroid}
-                onChange={(e) => setNewAndroid(e.target.value)}
-              />
-            </div>
-
-            <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg px-3.5 py-2.5">
-              {t.devices.demoDisclaimer}
-            </p>
-
-            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-1">
-              <Button variant="outline" onClick={closePairModal}>
-                {t.common.cancel}
-              </Button>
-              <Button type="submit" loading={submitting}>
-                {t.devices.addSampleDeviceBtn}
-              </Button>
-            </div>
-          </form>
+          <div className="flex justify-end pt-1">
+            <Button variant="outline" onClick={closePairModal}>
+              {t.common.close}
+            </Button>
+          </div>
         </div>
       </Modal>
 
@@ -448,7 +378,7 @@ export function DevicesPage() {
             <Button variant="outline" onClick={() => setDeviceToRemove(null)}>
               {t.common.cancel}
             </Button>
-            <Button variant="danger" onClick={confirmRemove}>
+            <Button variant="danger" loading={removing} onClick={confirmRemove}>
               {t.common.remove}
             </Button>
           </div>

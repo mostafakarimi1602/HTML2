@@ -89,10 +89,12 @@ export async function apiRequest<T>(
   }
 }
 
-/**
- * Used only by non-auth preview modules (devices/billing) until their
- * dedicated backend endpoints are added. Authentication never uses mock mode.
- */
-export function shouldUseMockAdapter(): boolean {
-  return APP_CONFIG.useMockAdapter || !APP_CONFIG.apiBaseUrl;
+export function isUnavailableApiError(code?: string): boolean {
+  return (
+    code === 'API_UNAVAILABLE' ||
+    code === 'HTTP_404' ||
+    code === 'HTTP_405' ||
+    code === 'HTTP_501' ||
+    code === 'NOT_FOUND'
+  );
 }

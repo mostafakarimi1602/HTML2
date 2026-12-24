@@ -11,6 +11,7 @@ import {
   MapPin,
   MessageSquare,
   MonitorSmartphone,
+  ServerOff,
   ShieldAlert,
   SlidersHorizontal,
   Smartphone,
@@ -20,8 +21,8 @@ import {
 } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
-import { useAuth } from '../../hooks/useAuth';
 import { useToast } from '../../hooks/useToast';
+import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
 import { formatDateTime, formatNumber } from '../../translations';
 import { Card } from '../../components/ui/Card';
@@ -45,16 +46,16 @@ const TAB_ORDER: { key: DeviceCapabilityKey; icon: typeof Smartphone }[] = [
 ];
 
 type ModifiableCapability = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
+type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
 
 export function DeviceDetailsPage() {
   const { deviceId } = useParams<{ deviceId: string }>();
   const navigate = useNavigate();
   const { t, language, isRtl } = useLanguage();
-  const { user } = useAuth();
   const { showToast } = useToast();
 
   const [device, setDevice] = useState<ManagedDevice | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<LoadState>('loading');
   const [activeTab, setActiveTab] = useState<DeviceCapabilityKey>('overview');
   const [removeOpen, setRemoveOpen] = useState(false);
 
@@ -66,17 +67,24 @@ export function DeviceDetailsPage() {
   useEffect(() => {
     if (!deviceId) return;
     let active = true;
-    setLoading(true);
+    setLoadState('loading');
     deviceService.getDevice(deviceId).then((res) => {
       if (!active) return;
       if (res.ok && res.data) {
         setDevice(res.data);
         setRequirePrompt(res.data.consentPolicy.requirePromptPerSession);
         setPersistentNotif(res.data.consentPolicy.showPersistentNotification);
+        setLoadState('ready');
       } else {
         setDevice(null);
+        if (res.error?.code === 'NETWORK_ERROR') {
+          setLoadState('networkError');
+        } else if (isUnavailableApiError(res.error?.code)) {
+          setLoadState('unavailable');
+        } else {
+          setLoadState('error');
+        }
       }
-      setLoading(false);
     });
     return () => {
       active = false;
@@ -86,11 +94,7 @@ export function DeviceDetailsPage() {
   const handleToggleConnection = async () => {
     if (!device) return;
     const nextStatus = device.status === 'online' ? 'offline' : 'online';
-    const res = await deviceService.setConnectionStatus(
-      device.id,
-      nextStatus,
-      user?.fullName || 'Workspace Owner'
-    );
+    const res = await deviceService.setConnectionStatus(device.id, nextStatus);
     if (res.ok && res.data) {
       setDevice(res.data);
       showToast(
@@ -99,50 +103,52 @@ export function DeviceDetailsPage() {
           : t.deviceDetails.reconnectSuccess,
         'info'
       );
+    } else {
+      showToast(t.common.actionFailed, 'error');
     }
   };
 
   const handleToggleConsent = async (cap: ModifiableCapability, grant: boolean) => {
     if (!device) return;
-    const res = await deviceService.toggleCapabilityConsent(
-      device.id,
-      cap,
-      grant,
-      user?.fullName || 'Workspace Owner'
-    );
+    const res = await deviceService.toggleCapabilityConsent(device.id, cap, grant);
     if (res.ok && res.data) {
       setDevice(res.data);
       showToast(
         grant ? t.deviceDetails.consentRequestedToast : t.deviceDetails.consentRevokedToast,
         grant ? 'success' : 'info'
       );
+    } else {
+      showToast(t.common.actionFailed, 'error');
     }
   };
 
   const handleSavePolicy = async () => {
     if (!device) return;
-    const res = await deviceService.updateConsentPolicy(
-      device.id,
-      {
-        requirePromptPerSession: requirePrompt,
-        showPersistentNotification: persistentNotif,
-      },
-      user?.fullName || 'Workspace Owner'
-    );
+    const res = await deviceService.updateConsentPolicy(device.id, {
+      requirePromptPerSession: requirePrompt,
+      showPersistentNotification: persistentNotif,
+    });
     if (res.ok && res.data) {
       setDevice(res.data);
       showToast(t.deviceDetails.policies.policySaved, 'success');
+    } else {
+      showToast(t.common.actionFailed, 'error');
     }
   };
 
   const handleRemoveDevice = async () => {
     if (!device) return;
-    await deviceService.removeDevice(device.id, user?.fullName || 'Workspace Owner');
-    showToast(t.devices.removeSuccess, 'info');
-    navigate('/devices');
+    const res = await deviceService.removeDevice(device.id);
+    if (res.ok) {
+      showToast(t.devices.removeSuccess, 'info');
+      navigate('/devices');
+    } else {
+      showToast(t.devices.removeFailed, 'error');
+      setRemoveOpen(false);
+    }
   };
 
-  if (loading) {
+  if (loadState === 'loading') {
     return (
       <DashboardLayout pageTitle={t.devices.viewDetails}>
         <Card padding="none">
@@ -154,13 +160,26 @@ export function DeviceDetailsPage() {
     );
   }
 
-  if (!device) {
+  if (loadState !== 'ready' || !device) {
+    const title =
+      loadState === 'networkError'
+        ? t.common.networkErrorTitle
+        : loadState === 'unavailable'
+        ? t.deviceDetails.notFoundTitle
+        : t.common.loadErrorTitle;
+    const description =
+      loadState === 'networkError'
+        ? t.common.networkErrorDesc
+        : loadState === 'unavailable'
+        ? t.devices.backendUnavailableDesc
+        : t.common.loadErrorDesc;
+
     return (
-      <DashboardLayout pageTitle={t.deviceDetails.notFoundTitle}>
+      <DashboardLayout pageTitle={title}>
         <EmptyState
-          icon={Smartphone}
-          title={t.deviceDetails.notFoundTitle}
-          description={t.deviceDetails.notFoundDesc}
+          icon={loadState === 'unavailable' ? ServerOff : Smartphone}
+          title={title}
+          description={description}
           action={
             <Link to="/devices">
               <Button>{t.deviceDetails.backToDevices}</Button>
@@ -321,8 +340,7 @@ export function DeviceDetailsPage() {
                 <StateLabel state={device.status} />
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {device.model} · {device.androidVersion} · {device.ownerLabel} ·{' '}
-                {t.common.demoData}
+                {device.model} · {device.androidVersion} · {device.ownerLabel}
               </p>
             </div>
 
@@ -336,7 +354,7 @@ export function DeviceDetailsPage() {
                 ) : (
                   <>
                     <Wifi className="h-4 w-4" />
-                    <span>{t.deviceDetails.reconnectDemoBtn}</span>
+                    <span>{t.deviceDetails.reconnectBtn}</span>
                   </>
                 )}
               </Button>

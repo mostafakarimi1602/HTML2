@@ -1,64 +1,66 @@
 import { useEffect, useState } from 'react';
-import { Check } from 'lucide-react';
+import { Check, CreditCard, ServerOff } from 'lucide-react';
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
-import { useAuth } from '../../hooks/useAuth';
-import { useToast } from '../../hooks/useToast';
+import { isUnavailableApiError } from '../../services/apiClient';
 import { billingService } from '../../services/billingService';
-import { deviceService } from '../../services/deviceService';
 import { formatCurrencyUsd, formatDate } from '../../translations';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { StateLabel } from '../../components/ui/StateLabel';
-import { Modal } from '../../components/ui/Modal';
+import { EmptyState, SkeletonRow } from '../../components/ui/EmptyState';
 import type { BillingCycle, BillingInvoice, PlanId, SubscriptionState } from '../../types';
+
+type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
+
+function classifyError(code?: string): LoadState {
+  if (code === 'NETWORK_ERROR') return 'networkError';
+  if (isUnavailableApiError(code)) return 'unavailable';
+  return 'error';
+}
 
 export function SubscriptionPage() {
   const { t, language } = useLanguage();
-  const { user } = useAuth();
-  const { showToast } = useToast();
 
   const plans = billingService.getPlans();
   const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
   const [invoices, setInvoices] = useState<BillingInvoice[]>([]);
+  const [subState, setSubState] = useState<LoadState>('loading');
+  const [invState, setInvState] = useState<LoadState>('loading');
   const [cycle, setCycle] = useState<BillingCycle>('monthly');
-  const [targetPlan, setTargetPlan] = useState<PlanId | null>(null);
-  const [updating, setUpdating] = useState(false);
 
   useEffect(() => {
+    let active = true;
     Promise.all([billingService.getSubscription(), billingService.getInvoices()]).then(
       ([subRes, invRes]) => {
+        if (!active) return;
         if (subRes.ok && subRes.data) {
           setSubscription(subRes.data);
           setCycle(subRes.data.billingCycle);
+          setSubState('ready');
+        } else {
+          setSubscription(null);
+          setSubState(classifyError(subRes.error?.code));
         }
-        if (invRes.ok && invRes.data) setInvoices(invRes.data);
+
+        if (invRes.ok && invRes.data) {
+          setInvoices(invRes.data);
+          setInvState('ready');
+        } else {
+          setInvoices([]);
+          setInvState(classifyError(invRes.error?.code));
+        }
       }
     );
+    return () => {
+      active = false;
+    };
   }, []);
 
   const planMeta = (id: PlanId) => {
     if (id === 'free') return { name: t.landing.planFreeName, desc: t.landing.planFreeDesc };
     if (id === 'pro') return { name: t.landing.planProName, desc: t.landing.planProDesc };
     return { name: t.landing.planBusinessName, desc: t.landing.planBusinessDesc };
-  };
-
-  const handleConfirmUpgrade = async () => {
-    if (!targetPlan) return;
-    setUpdating(true);
-    const res = await billingService.changePlan(targetPlan, cycle);
-    setUpdating(false);
-    if (res.ok && res.data) {
-      setSubscription(res.data);
-      deviceService.logAccountEvent(
-        'planUpdated',
-        `Selected ${targetPlan} (${cycle}) in preview mode`,
-        'billing',
-        user?.fullName || 'Workspace Owner'
-      );
-      showToast(t.subscription.upgradeSuccess, 'success');
-    }
-    setTargetPlan(null);
   };
 
   const comparisonRows = [
@@ -145,12 +147,50 @@ export function SubscriptionPage() {
           </div>
         </div>
 
-        {/* Plans grid */}
+        {/* Billing availability notice */}
+        {subState !== 'ready' && subState !== 'loading' && (
+          <Card padding="md" className="border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                {subState === 'networkError'
+                  ? t.common.networkErrorTitle
+                  : t.subscription.billingUnavailableTitle}
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {subState === 'networkError'
+                  ? t.common.networkErrorDesc
+                  : t.subscription.billingUnavailableDesc}
+              </p>
+            </div>
+          </Card>
+        )}
+
+        {/* Current subscription summary when available from API */}
+        {subState === 'ready' && subscription && (
+          <Card padding="md" className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                {t.subscription.currentPlanLabel}
+              </p>
+              <p className="text-lg font-semibold text-slate-900 dark:text-white">
+                {planMeta(subscription.planId).name}
+              </p>
+            </div>
+            <div className="text-sm text-slate-600 dark:text-slate-400 tabular-nums">
+              {t.subscription.renewsOn}: {formatDate(subscription.renewsAt, language)}
+            </div>
+          </Card>
+        )}
+
+        {/* Reference plans grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           {plans.map((plan) => {
             const info = planMeta(plan.id);
             const price = cycle === 'monthly' ? plan.monthlyPriceUsd : plan.annualPriceUsd;
-            const isCurrent = subscription?.planId === plan.id && subscription?.billingCycle === cycle;
+            const isCurrent =
+              subState === 'ready' &&
+              subscription?.planId === plan.id &&
+              subscription?.billingCycle === cycle;
             return (
               <Card
                 key={plan.id}
@@ -201,13 +241,8 @@ export function SubscriptionPage() {
                 </div>
 
                 <div className="pt-6">
-                  <Button
-                    fullWidth
-                    disabled={isCurrent}
-                    variant={isCurrent ? 'outline' : plan.highlighted ? 'primary' : 'outline'}
-                    onClick={() => setTargetPlan(plan.id)}
-                  >
-                    {isCurrent ? t.subscription.currentButton : t.subscription.upgradePlan}
+                  <Button fullWidth disabled variant="outline">
+                    {isCurrent ? t.subscription.currentButton : t.subscription.billingDisabledBtn}
                   </Button>
                 </div>
               </Card>
@@ -266,79 +301,83 @@ export function SubscriptionPage() {
               {t.subscription.billingHistorySubtitle}
             </p>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  <th className="py-3 px-6 text-start font-medium">
-                    {t.subscription.invoiceColumns.invoice}
-                  </th>
-                  <th className="py-3 px-4 text-start font-medium">
-                    {t.subscription.invoiceColumns.date}
-                  </th>
-                  <th className="py-3 px-4 text-start font-medium">
-                    {t.subscription.invoiceColumns.plan}
-                  </th>
-                  <th className="py-3 px-4 text-end font-medium">
-                    {t.subscription.invoiceColumns.amount}
-                  </th>
-                  <th className="py-3 px-6 text-end font-medium">
-                    {t.subscription.invoiceColumns.status}
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {invoices.map((inv) => (
-                  <tr key={inv.id}>
-                    <td className="py-3.5 px-6 font-mono text-xs text-slate-800 dark:text-slate-200">
-                      {inv.referenceCode}
-                    </td>
-                    <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-                      {formatDate(inv.date, language)}
-                    </td>
-                    <td className="py-3.5 px-4 text-slate-700 dark:text-slate-300">
-                      {inv.planName}
-                    </td>
-                    <td className="py-3.5 px-4 text-end text-slate-900 dark:text-white font-medium tabular-nums">
-                      {formatCurrencyUsd(inv.amountUsd, language)}
-                    </td>
-                    <td className="py-3.5 px-6 text-end">
-                      <StateLabel state={inv.status} />
-                    </td>
+          {invState === 'loading' ? (
+            <div>
+              <SkeletonRow />
+              <SkeletonRow />
+            </div>
+          ) : invState !== 'ready' ? (
+            <div className="p-8">
+              <EmptyState
+                icon={ServerOff}
+                title={
+                  invState === 'networkError'
+                    ? t.common.networkErrorTitle
+                    : t.subscription.billingUnavailableTitle
+                }
+                description={
+                  invState === 'networkError'
+                    ? t.common.networkErrorDesc
+                    : t.subscription.billingHistoryUnavailableDesc
+                }
+              />
+            </div>
+          ) : invoices.length === 0 ? (
+            <div className="p-8">
+              <EmptyState
+                icon={CreditCard}
+                title={t.subscription.noInvoicesTitle}
+                description={t.subscription.noInvoicesDesc}
+              />
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                    <th className="py-3 px-6 text-start font-medium">
+                      {t.subscription.invoiceColumns.invoice}
+                    </th>
+                    <th className="py-3 px-4 text-start font-medium">
+                      {t.subscription.invoiceColumns.date}
+                    </th>
+                    <th className="py-3 px-4 text-start font-medium">
+                      {t.subscription.invoiceColumns.plan}
+                    </th>
+                    <th className="py-3 px-4 text-end font-medium">
+                      {t.subscription.invoiceColumns.amount}
+                    </th>
+                    <th className="py-3 px-6 text-end font-medium">
+                      {t.subscription.invoiceColumns.status}
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {invoices.map((inv) => (
+                    <tr key={inv.id}>
+                      <td className="py-3.5 px-6 font-mono text-xs text-slate-800 dark:text-slate-200">
+                        {inv.referenceCode}
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                        {formatDate(inv.date, language)}
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-700 dark:text-slate-300">
+                        {inv.planName}
+                      </td>
+                      <td className="py-3.5 px-4 text-end text-slate-900 dark:text-white font-medium tabular-nums">
+                        {formatCurrencyUsd(inv.amountUsd, language)}
+                      </td>
+                      <td className="py-3.5 px-6 text-end">
+                        <StateLabel state={inv.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Card>
       </div>
-
-      <Modal
-        open={Boolean(targetPlan)}
-        onClose={() => setTargetPlan(null)}
-        title={t.subscription.upgradeModalTitle}
-        maxWidth="sm"
-      >
-        <div className="space-y-5">
-          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-            {t.subscription.upgradeModalDesc}
-          </p>
-          {targetPlan && (
-            <p className="text-sm font-medium text-slate-900 dark:text-white">
-              {planMeta(targetPlan).name} ·{' '}
-              {cycle === 'monthly' ? t.landing.monthly : t.landing.annual}
-            </p>
-          )}
-          <div className="flex justify-end gap-2.5">
-            <Button variant="outline" onClick={() => setTargetPlan(null)}>
-              {t.common.cancel}
-            </Button>
-            <Button loading={updating} onClick={handleConfirmUpgrade}>
-              {t.common.confirm}
-            </Button>
-          </div>
-        </div>
-      </Modal>
     </DashboardLayout>
   );
 }

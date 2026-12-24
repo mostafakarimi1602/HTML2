@@ -15,7 +15,7 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { LanguageSwitcher } from '../../components/ui/LanguageSwitcher';
 import { ThemeToggle } from '../../components/ui/ThemeToggle';
-import type { ActiveSessionItem, ManagedDevice } from '../../types';
+import type { ActiveSessionItem } from '../../types';
 
 export function SettingsPage() {
   const { t, language } = useLanguage();
@@ -34,20 +34,38 @@ export function SettingsPage() {
   const [pwError, setPwError] = useState('');
   const [savingPw, setSavingPw] = useState(false);
 
-  const [devices, setDevices] = useState<ManagedDevice[]>([]);
+  const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [sessions, setSessions] = useState<ActiveSessionItem[]>([]);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
+    let active = true;
     deviceService.listDevices().then((res) => {
-      if (res.ok && res.data) setDevices(res.data);
+      if (!active) return;
+      if (res.ok && res.data) {
+        setDeviceCount(res.data.length);
+      } else {
+        setDeviceCount(null);
+      }
     });
     authService.getActiveSessions().then((res) => {
-      if (res.ok && res.data) setSessions(res.data);
+      if (!active) return;
+      if (res.ok && res.data) {
+        setSessions(res.data);
+        setSessionsError(null);
+      } else {
+        setSessions([]);
+        setSessionsError(res.error?.code || 'API_UNAVAILABLE');
+      }
     });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleProfileSubmit = async (e: FormEvent) => {
@@ -59,7 +77,11 @@ export function SettingsPage() {
       organizationName: organization,
     });
     setSavingProfile(false);
-    if (ok) showToast(t.settings.profileUpdated, 'success');
+    if (ok) {
+      showToast(t.settings.profileUpdated, 'success');
+    } else {
+      showToast(t.auth.errors.apiUnavailable, 'error');
+    }
   };
 
   const handlePasswordSubmit = async (e: FormEvent) => {
@@ -97,7 +119,9 @@ export function SettingsPage() {
       setDeleteError(t.settings.deleteConfirmMismatch);
       return;
     }
+    setDeleting(true);
     const deleted = await deleteAccount();
+    setDeleting(false);
     if (!deleted) {
       setDeleteError(t.auth.errors.apiUnavailable);
       return;
@@ -250,7 +274,9 @@ export function SettingsPage() {
               <Button variant="outline" size="sm">
                 <Smartphone className="h-4 w-4" />
                 <span>
-                  {formatNumber(devices.length, language)} · {t.nav.devices}
+                  {deviceCount !== null
+                    ? `${formatNumber(deviceCount, language)} · ${t.nav.devices}`
+                    : t.nav.devices}
                 </span>
               </Button>
             </Link>
@@ -259,14 +285,29 @@ export function SettingsPage() {
             <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
               {t.security.sessionsTitle}
             </p>
-            {sessions.map((s) => (
-              <div key={s.id} className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-                <span>
-                  {s.deviceLabel} · {s.browser}
-                </span>
-                <span className="tabular-nums">{formatRelativeTime(s.lastActiveAt, language)}</span>
-              </div>
-            ))}
+            {sessionsError ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {sessionsError === 'NETWORK_ERROR'
+                  ? t.common.networkErrorDesc
+                  : t.security.sessionsLoadError}
+              </p>
+            ) : sessions.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t.security.sessionsEmpty}
+              </p>
+            ) : (
+              sessions.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400"
+                >
+                  <span>
+                    {s.deviceLabel} · {s.browser}
+                  </span>
+                  <span className="tabular-nums">{formatRelativeTime(s.lastActiveAt, language)}</span>
+                </div>
+              ))
+            )}
           </div>
         </Card>
 
@@ -321,7 +362,7 @@ export function SettingsPage() {
             <Button variant="outline" onClick={() => setDeleteOpen(false)}>
               {t.common.cancel}
             </Button>
-            <Button variant="danger" onClick={handleDeleteAccount}>
+            <Button variant="danger" loading={deleting} onClick={handleDeleteAccount}>
               {t.settings.deleteAccountBtn}
             </Button>
           </div>

@@ -1,8 +1,8 @@
-import { CheckCircle2, Clock3, Slash, Wifi, WifiOff, FileText } from 'lucide-react';
+import { CheckCircle2, Clock3, Slash, Wifi, WifiOff } from 'lucide-react';
 import { useLanguage } from '../../hooks/useLanguage';
 import type { CapabilityStatus, DeviceOnlineStatus } from '../../types';
 
-type StateKey = DeviceOnlineStatus | CapabilityStatus | 'paid' | 'pending' | 'demo' | 'active' | 'trial';
+type StateKey = DeviceOnlineStatus | CapabilityStatus | 'paid' | 'pending' | 'active' | 'trial';
 
 interface StateLabelProps {
   state: StateKey;
@@ -61,11 +61,6 @@ export function StateLabel({ state, className = '' }: StateLabelProps) {
       icon: Clock3,
       color: 'text-blue-700 dark:text-blue-400',
       label: t.status.trial,
-    },
-    demo: {
-      icon: FileText,
-      color: 'text-indigo-700 dark:text-indigo-400',
-      label: t.status.demo,
     },
   };
 

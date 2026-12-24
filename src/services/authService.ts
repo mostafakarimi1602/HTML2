@@ -2,26 +2,29 @@ import { APP_CONFIG } from '../config/app';
 import { AUTH_POLICY, isGmailAddress, normalizeEmail } from '../config/authPolicy';
 import type { ActiveSessionItem, ApiResult, AuthSession } from '../types';
 import { apiRequest } from './apiClient';
-import { clearAllDemoData } from './mockAdapters';
 
 // Browser session cookie is HttpOnly and never accessible to JavaScript.
 // Only non-sensitive session metadata and the session-bound CSRF token live in memory.
 let inMemoryCsrfToken: string | null = null;
 let inMemorySession: AuthSession | null = null;
 
-function clearLegacyStoredSession(): void {
+export function clearObsoleteLocalData(): void {
   try {
-    localStorage.removeItem(APP_CONFIG.storageKeys.session);
-    sessionStorage.removeItem(APP_CONFIG.storageKeys.session);
+    for (const key of APP_CONFIG.obsoleteStorageKeys) {
+      localStorage.removeItem(key);
+      sessionStorage.removeItem(key);
+    }
   } catch {
     // Ignore storage access errors
   }
 }
 
+clearObsoleteLocalData();
+
 function setInMemorySession(session: AuthSession | null): void {
   inMemorySession = session;
   inMemoryCsrfToken = session?.csrfToken ?? null;
-  clearLegacyStoredSession();
+  clearObsoleteLocalData();
 }
 
 export const authService = {
@@ -170,7 +173,6 @@ export const authService = {
 
     if (result.ok) {
       setInMemorySession(null);
-      clearAllDemoData();
     }
     return result;
   },

@@ -135,7 +135,7 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
 
           <div className="pt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
             <p>© {new Date().getFullYear()} NexaControl. {t.landing.footerRights}</p>
-            <p>{t.meta.demoBadge}</p>
+            <p>{t.landing.footerArchitectureNote}</p>
           </div>
         </div>
       </footer>

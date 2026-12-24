@@ -12,6 +12,7 @@ import {
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useAuth } from '../../hooks/useAuth';
+import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
 import { billingService } from '../../services/billingService';
 import { formatDate, formatNumber, formatRelativeTime } from '../../translations';
@@ -21,13 +22,23 @@ import { StateLabel } from '../../components/ui/StateLabel';
 import { EmptyState, SkeletonRow } from '../../components/ui/EmptyState';
 import type { ActivityEvent, ManagedDevice, SubscriptionState } from '../../types';
 
+type LoadState = 'loading' | 'ready' | 'unavailable' | 'networkError' | 'error';
+
+function classifyError(code?: string): LoadState {
+  if (code === 'NETWORK_ERROR') return 'networkError';
+  if (isUnavailableApiError(code)) return 'unavailable';
+  return 'error';
+}
+
 export function OverviewPage() {
   const { t, language, isRtl } = useLanguage();
   const { user } = useAuth();
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
+  const [devicesState, setDevicesState] = useState<LoadState>('loading');
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
+  const [activitiesState, setActivitiesState] = useState<LoadState>('loading');
   const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [subscriptionState, setSubscriptionState] = useState<LoadState>('loading');
 
   const ArrowIcon = isRtl ? ArrowLeft : ArrowRight;
 
@@ -39,16 +50,37 @@ export function OverviewPage() {
       billingService.getSubscription(),
     ]).then(([devRes, actRes, subRes]) => {
       if (!active) return;
-      if (devRes.ok && devRes.data) setDevices(devRes.data);
-      if (actRes.ok && actRes.data) setActivities(actRes.data);
-      if (subRes.ok && subRes.data) setSubscription(subRes.data);
-      setLoading(false);
+
+      if (devRes.ok && devRes.data) {
+        setDevices(devRes.data);
+        setDevicesState('ready');
+      } else {
+        setDevices([]);
+        setDevicesState(classifyError(devRes.error?.code));
+      }
+
+      if (actRes.ok && actRes.data) {
+        setActivities(actRes.data);
+        setActivitiesState('ready');
+      } else {
+        setActivities([]);
+        setActivitiesState(classifyError(actRes.error?.code));
+      }
+
+      if (subRes.ok && subRes.data) {
+        setSubscription(subRes.data);
+        setSubscriptionState('ready');
+      } else {
+        setSubscription(null);
+        setSubscriptionState(classifyError(subRes.error?.code));
+      }
     });
     return () => {
       active = false;
     };
   }, []);
 
+  const devicesReady = devicesState === 'ready';
   const onlineCount = devices.filter((d) => d.status === 'online').length;
   const offlineCount = devices.filter((d) => d.status === 'offline').length;
   const awaitingCount = devices.reduce((acc, dev) => {
@@ -63,14 +95,18 @@ export function OverviewPage() {
       ? t.landing.planFreeName
       : subscription?.planId === 'business'
       ? t.landing.planBusinessName
-      : t.landing.planProName;
+      : subscription?.planId === 'pro'
+      ? t.landing.planProName
+      : null;
 
   const planLimit =
     subscription?.planId === 'free'
       ? t.subscription.values.upTo3
       : subscription?.planId === 'business'
       ? t.subscription.values.upTo250
-      : t.subscription.values.upTo25;
+      : subscription?.planId === 'pro'
+      ? t.subscription.values.upTo25
+      : null;
 
   const stats = [
     { label: t.dashboard.totalDevices, value: devices.length },
@@ -81,6 +117,12 @@ export function OverviewPage() {
 
   const getEventTitle = (key: string) => {
     return t.activity.events[key as keyof typeof t.activity.events] || key;
+  };
+
+  const statusNoteFor = (state: LoadState) => {
+    if (state === 'networkError') return t.common.networkErrorTitle;
+    if (state === 'unavailable') return t.common.notAvailableYet;
+    return t.common.loadErrorTitle;
   };
 
   return (
@@ -112,11 +154,13 @@ export function OverviewPage() {
                 {stat.label}
               </p>
               <p className="text-3xl font-semibold tracking-tight text-slate-900 dark:text-white tabular-nums">
-                {loading ? '—' : formatNumber(stat.value, language)}
+                {devicesReady ? formatNumber(stat.value, language) : '—'}
               </p>
-              <p className="text-xs text-slate-400 dark:text-slate-500">
-                {t.common.demoData}
-              </p>
+              {devicesState !== 'loading' && devicesState !== 'ready' && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {statusNoteFor(devicesState)}
+                </p>
+              )}
             </Card>
           ))}
         </div>
@@ -142,11 +186,31 @@ export function OverviewPage() {
               </Link>
             </div>
 
-            {loading ? (
+            {devicesState === 'loading' ? (
               <div>
                 <SkeletonRow />
                 <SkeletonRow />
                 <SkeletonRow />
+              </div>
+            ) : devicesState !== 'ready' ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={Smartphone}
+                  title={
+                    devicesState === 'networkError'
+                      ? t.common.networkErrorTitle
+                      : devicesState === 'unavailable'
+                      ? t.devices.backendUnavailableTitle
+                      : t.common.loadErrorTitle
+                  }
+                  description={
+                    devicesState === 'networkError'
+                      ? t.common.networkErrorDesc
+                      : devicesState === 'unavailable'
+                      ? t.devices.backendUnavailableDesc
+                      : t.common.loadErrorDesc
+                  }
+                />
               </div>
             ) : devices.length === 0 ? (
               <div className="p-6">
@@ -267,32 +331,42 @@ export function OverviewPage() {
                   {user?.fullName}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {user?.email} ·{' '}
-                  {user?.registeredVia === 'demo'
-                    ? t.dashboard.demoAccountLabel
-                    : t.dashboard.androidAccountLabel}
+                  {user?.email} · {t.dashboard.androidAccountLabel}
                 </p>
               </div>
               <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {t.dashboard.subscriptionSummaryTitle}
-                  </span>
-                  <span className="font-semibold text-slate-900 dark:text-white">{planName}</span>
-                </div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {t.dashboard.devicesLimitLabel}
-                  </span>
-                  <span className="text-slate-700 dark:text-slate-300">{planLimit}</span>
-                </div>
-                {subscription && (
-                  <div className="flex items-center justify-between text-xs">
+                {subscriptionState === 'ready' && subscription && planName ? (
+                  <>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {t.dashboard.subscriptionSummaryTitle}
+                      </span>
+                      <span className="font-semibold text-slate-900 dark:text-white">{planName}</span>
+                    </div>
+                    {planLimit && (
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {t.dashboard.devicesLimitLabel}
+                        </span>
+                        <span className="text-slate-700 dark:text-slate-300">{planLimit}</span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {t.subscription.renewsOn}
+                      </span>
+                      <span className="text-slate-700 dark:text-slate-300 tabular-nums">
+                        {formatDate(subscription.renewsAt, language)}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-slate-500 dark:text-slate-400">
-                      {t.subscription.renewsOn}
+                      {t.dashboard.subscriptionSummaryTitle}
                     </span>
-                    <span className="text-slate-700 dark:text-slate-300 tabular-nums">
-                      {formatDate(subscription.renewsAt, language)}
+                    <span className="text-slate-600 dark:text-slate-400">
+                      {subscriptionState === 'loading' ? '—' : statusNoteFor(subscriptionState)}
                     </span>
                   </div>
                 )}
@@ -333,11 +407,39 @@ export function OverviewPage() {
             </Link>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {loading ? (
+            {activitiesState === 'loading' ? (
               <>
                 <SkeletonRow />
                 <SkeletonRow />
               </>
+            ) : activitiesState !== 'ready' ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={Activity}
+                  title={
+                    activitiesState === 'networkError'
+                      ? t.common.networkErrorTitle
+                      : activitiesState === 'unavailable'
+                      ? t.activity.backendUnavailableTitle
+                      : t.common.loadErrorTitle
+                  }
+                  description={
+                    activitiesState === 'networkError'
+                      ? t.common.networkErrorDesc
+                      : activitiesState === 'unavailable'
+                      ? t.activity.backendUnavailableDesc
+                      : t.common.loadErrorDesc
+                  }
+                />
+              </div>
+            ) : activities.length === 0 ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={Activity}
+                  title={t.activity.noEventsTitle}
+                  description={t.activity.noEventsDesc}
+                />
+              </div>
             ) : (
               activities.slice(0, 5).map((ev) => (
                 <div
