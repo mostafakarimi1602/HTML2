@@ -1,16 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Bell,
   Camera,
+  CheckCircle2,
+  Clock,
   FolderOpen,
   Image as ImageIcon,
   Lock,
   MapPin,
   MessageSquare,
   MonitorSmartphone,
+  Send,
   ServerOff,
   ShieldAlert,
   SlidersHorizontal,
@@ -21,6 +25,7 @@ import {
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useToast } from '../../hooks/useToast';
+import { useVisibilityPolling } from '../../hooks/useVisibilityPolling';
 import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService } from '../../services/deviceService';
 import { formatDateTime, formatNumber } from '../../translations';
@@ -29,7 +34,7 @@ import { Button } from '../../components/ui/Button';
 import { StateLabel } from '../../components/ui/StateLabel';
 import { EmptyState, SkeletonRow } from '../../components/ui/EmptyState';
 import { Modal } from '../../components/ui/Modal';
-import type { DeviceCapabilityKey, ManagedDevice } from '../../types';
+import type { DeviceCapabilityKey, DeviceCommand, ManagedDevice } from '../../types';
 
 const TAB_ORDER: { key: DeviceCapabilityKey; icon: typeof Smartphone }[] = [
   { key: 'overview', icon: Smartphone },
@@ -54,6 +59,9 @@ export function DeviceDetailsPage() {
   const { showToast } = useToast();
 
   const [device, setDevice] = useState<ManagedDevice | null>(null);
+  const [commands, setCommands] = useState<DeviceCommand[]>([]);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState(false);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [activeTab, setActiveTab] = useState<DeviceCapabilityKey>('overview');
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -63,22 +71,40 @@ export function DeviceDetailsPage() {
 
   const BackArrow = isRtl ? ArrowRight : ArrowLeft;
 
+  const upsertCommand = useCallback((cmd?: DeviceCommand) => {
+    if (!cmd) return;
+    setCommands((prev) => {
+      const without = prev.filter((item) => item.id !== cmd.id);
+      return [cmd, ...without].slice(0, 30);
+    });
+  }, []);
+
   useEffect(() => {
     if (!deviceId) return;
     let active = true;
     setLoadState('loading');
-    deviceService.getDevice(deviceId).then((res) => {
+    setRefreshError(false);
+
+    Promise.all([
+      deviceService.getDevice(deviceId),
+      deviceService.listDeviceCommands(deviceId, { limit: 30 }),
+    ]).then(([devRes, cmdRes]) => {
       if (!active) return;
-      if (res.ok && res.data) {
-        setDevice(res.data);
-        setRequirePrompt(res.data.consentPolicy.requirePromptPerSession);
-        setPersistentNotif(res.data.consentPolicy.showPersistentNotification);
+      if (devRes.ok && devRes.data) {
+        setDevice(devRes.data);
+        setRequirePrompt(devRes.data.consentPolicy.requirePromptPerSession);
+        setPersistentNotif(devRes.data.consentPolicy.showPersistentNotification);
+        if (cmdRes.ok && cmdRes.data) {
+          setCommands(cmdRes.data.commands);
+        }
+        setLastRefreshedAt(new Date().toISOString());
         setLoadState('ready');
       } else {
         setDevice(null);
-        if (res.error?.code === 'NETWORK_ERROR') {
+        setCommands([]);
+        if (devRes.error?.code === 'NETWORK_ERROR') {
           setLoadState('networkError');
-        } else if (isUnavailableApiError(res.error?.code)) {
+        } else if (isUnavailableApiError(devRes.error?.code)) {
           setLoadState('unavailable');
         } else {
           setLoadState('error');
@@ -90,11 +116,40 @@ export function DeviceDetailsPage() {
     };
   }, [deviceId]);
 
+  const refreshDetailsSilently = useCallback(async () => {
+    if (!deviceId) return;
+    const [devRes, cmdRes] = await Promise.all([
+      deviceService.getDevice(deviceId),
+      deviceService.listDeviceCommands(deviceId, { limit: 30 }),
+    ]);
+
+    if (devRes.ok && devRes.data) {
+      setDevice(devRes.data);
+      if (cmdRes.ok && cmdRes.data) {
+        setCommands(cmdRes.data.commands);
+        setRefreshError(false);
+      } else {
+        setRefreshError(true);
+      }
+      setLastRefreshedAt(new Date().toISOString());
+    } else {
+      // Keep previously loaded valid state on transient failures.
+      setRefreshError(true);
+    }
+  }, [deviceId]);
+
+  useVisibilityPolling({
+    intervalMs: 4000,
+    enabled: loadState === 'ready' && Boolean(deviceId),
+    onPoll: refreshDetailsSilently,
+  });
+
   const handleDisconnect = async () => {
-    if (!device || device.status !== 'online') return;
+    if (!device) return;
     const res = await deviceService.disconnectDevice(device.id);
     if (res.ok && res.data) {
       setDevice(res.data);
+      upsertCommand(res.data.command);
       showToast(t.deviceDetails.disconnectSuccess, 'info');
     } else {
       showToast(t.common.actionFailed, 'error');
@@ -106,9 +161,10 @@ export function DeviceDetailsPage() {
     const res = await deviceService.toggleCapabilityConsent(device.id, cap, grant);
     if (res.ok && res.data) {
       setDevice(res.data);
+      upsertCommand(res.data.command);
       showToast(
         grant ? t.deviceDetails.consentRequestedToast : t.deviceDetails.consentRevokedToast,
-        grant ? 'success' : 'info'
+        'info'
       );
     } else {
       showToast(t.common.actionFailed, 'error');
@@ -197,10 +253,102 @@ export function DeviceDetailsPage() {
     appNotifications: t.deviceDetails.placeholders.notificationsEmpty,
   };
 
+  const renderCommandStatus = (cmd: DeviceCommand) => {
+    const isOfflinePending = cmd.status === 'pending' && device.status === 'offline';
+    const label = isOfflinePending
+      ? t.deviceDetails.commands.statuses.pendingOffline
+      : t.deviceDetails.commands.statuses[cmd.status];
+
+    if (cmd.status === 'succeeded') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{label}</span>
+        </span>
+      );
+    }
+    if (cmd.status === 'failed' || cmd.status === 'expired') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{label}</span>
+        </span>
+      );
+    }
+    if (cmd.status === 'delivered') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 whitespace-nowrap">
+          <Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{label}</span>
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+        <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>{label}</span>
+      </span>
+    );
+  };
+
+  const renderCommandDetails = (cmd: DeviceCommand): string => {
+    if (cmd.status === 'failed' && cmd.errorCode) {
+      return cmd.errorCode;
+    }
+    if (cmd.status === 'pending' && device.status === 'offline') {
+      return t.deviceDetails.commands.offlinePendingNote;
+    }
+    if (cmd.status === 'delivered') {
+      return t.deviceDetails.commands.deliveredNote;
+    }
+    if (cmd.status === 'succeeded' && cmd.result) {
+      const parts: string[] = [];
+      if (cmd.commandType === 'REQUEST_CAPABILITY' && 'osPermissionGranted' in cmd.result) {
+        parts.push(
+          cmd.result.osPermissionGranted
+            ? t.deviceDetails.commands.resultLabels.osPermissionGranted
+            : t.deviceDetails.commands.resultLabels.osPermissionMissing
+        );
+        if (cmd.result.appConsentGranted) {
+          parts.push(t.deviceDetails.commands.resultLabels.appConsentGranted);
+        }
+      } else if (cmd.commandType === 'REVOKE_CAPABILITY' && 'operationStopped' in cmd.result) {
+        if (cmd.result.operationStopped) {
+          parts.push(t.deviceDetails.commands.resultLabels.operationStopped);
+        }
+        parts.push(
+          cmd.result.osPermissionRevoked
+            ? t.deviceDetails.commands.resultLabels.osPermissionRevoked
+            : t.deviceDetails.commands.resultLabels.osPermissionNotRevoked
+        );
+      } else if (cmd.commandType === 'DISCONNECT' && 'sessionStopped' in cmd.result) {
+        if (cmd.result.sessionStopped) {
+          parts.push(t.deviceDetails.commands.resultLabels.sessionStopped);
+        }
+        if (cmd.result.resourcesReleased) {
+          parts.push(t.deviceDetails.commands.resultLabels.resourcesReleased);
+        }
+      }
+      return parts.join(' · ') || '—';
+    }
+    return '—';
+  };
+
+  const formatCommandTarget = (cmd: DeviceCommand): string => {
+    const typeLabel = t.deviceDetails.commands.types[cmd.commandType];
+    if ('capability' in cmd.payload) {
+      return `${typeLabel} · ${t.deviceDetails.tabs[cmd.payload.capability]}`;
+    }
+    return typeLabel;
+  };
+
   const renderCapabilityPanel = (capKey: ModifiableCapability) => {
     const cap = device.capabilities[capKey];
     const TabMeta = TAB_ORDER.find((item) => item.key === capKey)!;
     const Icon = TabMeta.icon;
+    const latestCmd = commands.find(
+      (cmd) => 'capability' in cmd.payload && cmd.payload.capability === capKey
+    );
 
     return (
       <div className="space-y-6">
@@ -265,6 +413,25 @@ export function DeviceDetailsPage() {
               </p>
             </div>
           </div>
+
+          {latestCmd && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {formatCommandTarget(latestCmd)}
+                </span>
+                {renderCommandStatus(latestCmd)}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {renderCommandDetails(latestCmd)}
+              </p>
+              {latestCmd.commandType === 'REVOKE_CAPABILITY' && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 pt-0.5">
+                  {t.deviceDetails.commands.revokeBoundaryNote}
+                </p>
+              )}
+            </div>
+          )}
 
           <p className="text-xs text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
             {getCapNote(cap.noteKey)}
@@ -335,6 +502,16 @@ export function DeviceDetailsPage() {
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {device.model} · {device.androidVersion} · {device.ownerLabel}
               </p>
+              {lastRefreshedAt && (
+                <p className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                  {t.devices.lastRefreshedLabel} {formatDateTime(lastRefreshedAt, language)}
+                </p>
+              )}
+              {refreshError && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  {t.devices.refreshErrorKeepingData}
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -501,6 +678,75 @@ export function DeviceDetailsPage() {
                   );
                 })}
               </div>
+            </Card>
+
+            <Card padding="none">
+              <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4 space-y-0.5">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  {t.deviceDetails.commands.title}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t.deviceDetails.commands.subtitle}
+                </p>
+              </div>
+              {commands.length === 0 ? (
+                <div className="px-6 py-8 text-center space-y-1">
+                  <p className="text-sm font-medium text-slate-900 dark:text-white">
+                    {t.deviceDetails.commands.emptyTitle}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {t.deviceDetails.commands.emptyDesc}
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                        <th className="py-3 px-6 text-start font-medium">
+                          {t.deviceDetails.commands.columns.command}
+                        </th>
+                        <th className="py-3 px-4 text-start font-medium">
+                          {t.deviceDetails.commands.columns.status}
+                        </th>
+                        <th className="py-3 px-4 text-start font-medium hidden sm:table-cell">
+                          {t.deviceDetails.commands.columns.attempts}
+                        </th>
+                        <th className="py-3 px-4 text-start font-medium hidden md:table-cell">
+                          {t.deviceDetails.commands.columns.created}
+                        </th>
+                        <th className="py-3 px-6 text-start font-medium hidden lg:table-cell">
+                          {t.deviceDetails.commands.columns.details}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {commands.map((cmd) => (
+                        <tr key={cmd.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                          <td className="py-3.5 px-6">
+                            <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white">
+                              {formatCommandTarget(cmd)}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
+                              {cmd.id}
+                            </p>
+                          </td>
+                          <td className="py-3.5 px-4">{renderCommandStatus(cmd)}</td>
+                          <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 tabular-nums hidden sm:table-cell">
+                            {formatNumber(cmd.attemptCount, language)}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap hidden md:table-cell">
+                            {formatDateTime(cmd.createdAt, language)}
+                          </td>
+                          <td className="py-3.5 px-6 text-xs text-slate-600 dark:text-slate-400 max-w-xs hidden lg:table-cell">
+                            {renderCommandDetails(cmd)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </Card>
           </div>
         )}

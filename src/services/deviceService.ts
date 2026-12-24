@@ -1,4 +1,13 @@
-import type { ActivityEvent, ApiResult, DeviceCapabilityKey, ManagedDevice } from '../types';
+import type {
+  ActivityEvent,
+  ApiResult,
+  DeviceActionResponse,
+  DeviceCapabilityKey,
+  DeviceCommand,
+  DeviceCommandListResponse,
+  DeviceCommandStatus,
+  ManagedDevice,
+} from '../types';
 import { apiRequest } from './apiClient';
 import { authService } from './authService';
 
@@ -26,6 +35,34 @@ export const deviceService = {
     });
   },
 
+  async listDeviceCommands(
+    id: string,
+    options: { limit?: number; offset?: number; status?: DeviceCommandStatus | 'all' } = {}
+  ): Promise<ApiResult<DeviceCommandListResponse>> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.offset !== undefined) params.set('offset', String(options.offset));
+    if (options.status && options.status !== 'all') params.set('status', options.status);
+    const qs = params.toString();
+    return apiRequest<DeviceCommandListResponse>(
+      `/api/devices/${encodeURIComponent(id)}/commands${qs ? `?${qs}` : ''}`,
+      {
+        method: 'GET',
+        credentials: 'include',
+      }
+    );
+  },
+
+  async getDeviceCommand(id: string, commandId: string): Promise<ApiResult<DeviceCommand>> {
+    return apiRequest<DeviceCommand>(
+      `/api/devices/${encodeURIComponent(id)}/commands/${encodeURIComponent(commandId)}`,
+      {
+        method: 'GET',
+        credentials: 'include',
+      }
+    );
+  },
+
   async createPairingCode(input?: {
     deviceNameHint?: string;
     ownerLabelHint?: string;
@@ -46,8 +83,8 @@ export const deviceService = {
     });
   },
 
-  async disconnectDevice(id: string): Promise<ApiResult<ManagedDevice>> {
-    return apiRequest<ManagedDevice>(`/api/devices/${encodeURIComponent(id)}/connection`, {
+  async disconnectDevice(id: string): Promise<ApiResult<DeviceActionResponse>> {
+    return apiRequest<DeviceActionResponse>(`/api/devices/${encodeURIComponent(id)}/connection`, {
       method: 'POST',
       body: { status: 'offline' },
       credentials: 'include',
@@ -59,8 +96,8 @@ export const deviceService = {
     id: string,
     capability: ModifiableCapability,
     grant: boolean
-  ): Promise<ApiResult<ManagedDevice>> {
-    return apiRequest<ManagedDevice>(
+  ): Promise<ApiResult<DeviceActionResponse>> {
+    return apiRequest<DeviceActionResponse>(
       `/api/devices/${encodeURIComponent(id)}/capabilities/${encodeURIComponent(capability)}`,
       {
         method: 'PATCH',

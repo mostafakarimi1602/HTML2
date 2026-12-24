@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { sha256Hex } from '../crypto.ts';
+import { COMMAND_TTL_MS, MAX_COMMANDS_PER_HEARTBEAT } from '../deviceCommands.ts';
 import { HEARTBEAT_ONLINE_WINDOW_MS, PAIRING_CODE_TTL_MS } from '../devices.ts';
 import type { D1Database, D1PreparedStatement, D1Result, Env } from '../env.ts';
 import { SESSION_COOKIE_NAME } from '../http.ts';
@@ -18,6 +19,7 @@ const MIGRATIONS_0001_TO_0004 = [
 ] as const;
 
 const MIGRATION_0005 = 'migrations/0005_device_management.sql';
+const MIGRATION_0006 = 'migrations/0006_device_commands.sql';
 
 class SqliteD1Statement implements D1PreparedStatement {
   private readonly db: DatabaseSync;
@@ -67,7 +69,7 @@ class SqliteD1Statement implements D1PreparedStatement {
   }
 }
 
-function createHarness(options: { apply0005?: boolean } = {}) {
+function createHarness(options: { apply0005?: boolean; apply0006?: boolean } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec('PRAGMA foreign_keys = ON;');
   for (const file of MIGRATIONS_0001_TO_0004) {
@@ -75,6 +77,9 @@ function createHarness(options: { apply0005?: boolean } = {}) {
   }
   if (options.apply0005 !== false) {
     sqlite.exec(readFileSync(resolve(process.cwd(), MIGRATION_0005), 'utf8'));
+  }
+  if (options.apply0005 !== false && options.apply0006 !== false) {
+    sqlite.exec(readFileSync(resolve(process.cwd(), MIGRATION_0006), 'utf8'));
   }
 
   const db: D1Database = {
@@ -653,7 +658,7 @@ test('device isolation, malformed IDs, heartbeat-derived status, consent gating,
   ).json()) as { status: string };
   assert.equal(devStale.status, 'offline');
 
-  // Fresh heartbeat + web disconnect sets status offline.
+  // Fresh heartbeat + web disconnect queues DISCONNECT command without falsely marking offline.
   await h.call('/api/device/heartbeat', {
     method: 'POST',
     headers: { Authorization: `Device ${deviceCred}` },
@@ -669,7 +674,31 @@ test('device isolation, malformed IDs, heartbeat-derived status, consent gating,
     json: { status: 'offline' },
   });
   assert.equal(webDisconnect.status, 200);
-  assert.equal(((await webDisconnect.json()) as { status: string }).status, 'offline');
+  const webDisconnectBody = (await webDisconnect.json()) as {
+    status: string;
+    command: { id: string; commandType: string; status: string };
+  };
+  assert.equal(webDisconnectBody.status, 'online');
+  assert.equal(webDisconnectBody.command.commandType, 'DISCONNECT');
+  assert.equal(webDisconnectBody.command.status, 'pending');
+
+  // Android acknowledges DISCONNECT execution -> device transitions to offline.
+  const ackDisconnect = await h.call(`/api/device/commands/${webDisconnectBody.command.id}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${deviceCred}` },
+    json: {
+      status: 'succeeded',
+      commandType: 'DISCONNECT',
+      result: { sessionStopped: true, resourcesReleased: true },
+    },
+  });
+  assert.equal(ackDisconnect.status, 200);
+  const ackDisconnectBody = (await ackDisconnect.json()) as {
+    command: { status: string };
+    device: { status: string };
+  };
+  assert.equal(ackDisconnectBody.command.status, 'succeeded');
+  assert.equal(ackDisconnectBody.device.status, 'offline');
 
   // Web capability grant request keeps capability awaiting_permission until Android confirms.
   const reqCap = await h.call(`/api/devices/${deviceId}/capabilities/location`, {
@@ -920,4 +949,430 @@ test('health endpoint reports ok through createWorkerHandler', async () => {
     service: 'nexacontrol-api',
     database: 'ok',
   });
+});
+
+test('migration 0006 preserves existing 0001-0005 data and enforces command CHECK constraints', async () => {
+  const h = createHarness({ apply0005: true, apply0006: false });
+  const alice = await registerAndroidUser(h, 'upgrade.cmd@gmail.com', 'Upgrade User');
+  const { paired } = await pairDeviceForUser(h, alice, { name: 'Pre-0006 Device' });
+
+  const preUsers = (h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
+  const preSessions = (h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c;
+  const preDevices = (h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices').get() as { c: number }).c;
+  const preAudits = (h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c;
+
+  h.sqlite.exec(readFileSync(resolve(process.cwd(), MIGRATION_0006), 'utf8'));
+
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, preUsers);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, preSessions);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM devices').get() as { c: number }).c, preDevices);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, preAudits);
+
+  // Reject invalid command_type.
+  assert.throws(() => {
+    h.sqlite
+      .prepare(
+        `INSERT INTO device_commands (
+          id, device_id, user_id, command_type, payload_json, status,
+          created_at, expires_at, updated_at
+        ) VALUES ('cmd_bad_type', ?, ?, 'SHELL_EXEC', '{}', 'pending',
+                  '2026-12-24T12:00:00.000Z', '2026-12-24T12:10:00.000Z', '2026-12-24T12:00:00.000Z')`
+      )
+      .run(paired.device.id, alice.userId);
+  });
+
+  // Reject invalid status.
+  assert.throws(() => {
+    h.sqlite
+      .prepare(
+        `INSERT INTO device_commands (
+          id, device_id, user_id, command_type, payload_json, status,
+          created_at, expires_at, updated_at
+        ) VALUES ('cmd_bad_status', ?, ?, 'DISCONNECT', '{}', 'executing_forever',
+                  '2026-12-24T12:00:00.000Z', '2026-12-24T12:10:00.000Z', '2026-12-24T12:00:00.000Z')`
+      )
+      .run(paired.device.id, alice.userId);
+  });
+});
+
+test('command queue enforces isolation, bounded idempotent heartbeat delivery, and offline pending state', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'alice.cmd@gmail.com', 'Alice');
+  const bob = await registerAndroidUser(h, 'bob.cmd@gmail.com', 'Bob');
+  const aliceDev = await pairDeviceForUser(h, alice, { name: 'Alice Phone' });
+  const bobDev = await pairDeviceForUser(h, bob, { name: 'Bob Phone' });
+
+  // User A cannot read command history of User B's device.
+  const crossList = await h.call(`/api/devices/${bobDev.paired.device.id}/commands`, {
+    headers: { Cookie: alice.cookieHeader },
+  });
+  assert.equal(crossList.status, 404);
+
+  // Offline device: enqueue REQUEST_CAPABILITY, verify it stays pending & not connected.
+  const reqLoc = await h.call(`/api/devices/${aliceDev.paired.device.id}/capabilities/location`, {
+    method: 'PATCH',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+    json: { grant: true },
+  });
+  assert.equal(reqLoc.status, 200);
+  const reqLocBody = (await reqLoc.json()) as {
+    status: string;
+    capabilities: { location: { status: string; ownerConsentGranted: boolean } };
+    command: { id: string; commandType: string; status: string; payload: { capability: string } };
+  };
+  assert.equal(reqLocBody.status, 'offline');
+  assert.equal(reqLocBody.capabilities.location.status, 'awaiting_permission');
+  assert.equal(reqLocBody.capabilities.location.ownerConsentGranted, false);
+  assert.equal(reqLocBody.command.commandType, 'REQUEST_CAPABILITY');
+  assert.equal(reqLocBody.command.status, 'pending');
+  assert.equal(reqLocBody.command.payload.capability, 'location');
+
+  // Repeating the same active request de-duplicates instead of flooding the queue.
+  const reqLocDup = await h.call(`/api/devices/${aliceDev.paired.device.id}/capabilities/location`, {
+    method: 'PATCH',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+    json: { grant: true },
+  });
+  const reqLocDupBody = (await reqLocDup.json()) as { command: { id: string } };
+  assert.equal(reqLocDupBody.command.id, reqLocBody.command.id);
+
+  // Bob's device heartbeat must NEVER receive Alice's command.
+  const bobHb = await h.call('/api/device/heartbeat', {
+    method: 'POST',
+    headers: { Authorization: `Device ${bobDev.paired.deviceCredential}` },
+    json: {},
+  });
+  assert.equal(bobHb.status, 200);
+  assert.deepEqual(((await bobHb.json()) as { commands: unknown[] }).commands, []);
+
+  // Alice's concurrent heartbeats deliver command idempotently with single commandDelivered audit log.
+  const [hb1, hb2] = await Promise.all([
+    h.call('/api/device/heartbeat', {
+      method: 'POST',
+      headers: { Authorization: `Device ${aliceDev.paired.deviceCredential}` },
+      json: { batteryLevel: 82 },
+    }),
+    h.call('/api/device/heartbeat', {
+      method: 'POST',
+      headers: { Authorization: `Device ${aliceDev.paired.deviceCredential}` },
+      json: { batteryLevel: 82 },
+    }),
+  ]);
+  const hb1Body = (await hb1.json()) as {
+    commands: Array<{ id: string; commandType: string }>;
+  };
+  const hb2Body = (await hb2.json()) as {
+    commands: Array<{ id: string; commandType: string }>;
+  };
+  assert.equal(hb1Body.commands.length, 1);
+  assert.equal(hb2Body.commands.length, 1);
+  assert.equal(hb1Body.commands[0].id, reqLocBody.command.id);
+  assert.equal(hb2Body.commands[0].id, reqLocBody.command.id);
+
+  // Verify no sensitive fields leaked in heartbeat response.
+  const hbText = JSON.stringify(hb1Body);
+  assert.equal(hbText.includes('credential'), false);
+  assert.equal(hbText.includes('token'), false);
+
+  // Delivery alone MUST NOT mark command succeeded or capability connected.
+  const cmdAfterHb = (await (
+    await h.call(`/api/devices/${aliceDev.paired.device.id}/commands/${reqLocBody.command.id}`, {
+      headers: { Cookie: alice.cookieHeader },
+    })
+  ).json()) as { status: string; attemptCount: number; deliveredAt: string | null };
+  assert.equal(cmdAfterHb.status, 'delivered');
+  assert.equal(cmdAfterHb.attemptCount, 2);
+  assert.ok(cmdAfterHb.deliveredAt);
+
+  const deliveredAudits = (
+    h.sqlite
+      .prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandDelivered'`)
+      .get(aliceDev.paired.device.id) as { c: number }
+  ).c;
+  assert.equal(deliveredAudits, 1);
+
+  // Verify bounded delivery limit (MAX_COMMANDS_PER_HEARTBEAT = 10).
+  const capKeys = [
+    'screenMirroring',
+    'camera',
+    'contacts',
+    'sms',
+    'gallery',
+    'files',
+    'appNotifications',
+  ];
+  for (const key of capKeys) {
+    await h.call(`/api/devices/${aliceDev.paired.device.id}/capabilities/${key}`, {
+      method: 'PATCH',
+      headers: {
+        Origin: h.baseOrigin,
+        Cookie: alice.cookieHeader,
+        'X-CSRF-Token': alice.csrfToken,
+      },
+      json: { grant: true },
+    });
+    await h.call(`/api/devices/${aliceDev.paired.device.id}/capabilities/${key}`, {
+      method: 'PATCH',
+      headers: {
+        Origin: h.baseOrigin,
+        Cookie: alice.cookieHeader,
+        'X-CSRF-Token': alice.csrfToken,
+      },
+      json: { grant: false },
+    });
+  }
+  const boundedHb = (await (
+    await h.call('/api/device/heartbeat', {
+      method: 'POST',
+      headers: { Authorization: `Device ${aliceDev.paired.deviceCredential}` },
+      json: {},
+    })
+  ).json()) as { commands: unknown[] };
+  assert.equal(boundedHb.commands.length, MAX_COMMANDS_PER_HEARTBEAT);
+});
+
+test('command acknowledgements handle success, failure, idempotency, expiry, malformed payloads, revocation, and concurrency', async () => {
+  const h = createHarness();
+  const alice = await registerAndroidUser(h, 'alice.ack@gmail.com', 'Alice');
+  const bob = await registerAndroidUser(h, 'bob.ack@gmail.com', 'Bob');
+  const aliceDev = await pairDeviceForUser(h, alice, { name: 'Alice Handset' });
+  const bobDev = await pairDeviceForUser(h, bob, { name: 'Bob Handset' });
+  const devId = aliceDev.paired.device.id;
+  const devCred = aliceDev.paired.deviceCredential;
+
+  // Enqueue REQUEST_CAPABILITY(location)
+  const reqRes = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+    json: { grant: true },
+  });
+  const reqCmdId = ((await reqRes.json()) as { command: { id: string } }).command.id;
+
+  // Bob's device cannot ack Alice's command.
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${reqCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${bobDev.paired.deviceCredential}` },
+        json: {
+          status: 'succeeded',
+          result: { appConsentGranted: true, osPermissionGranted: true },
+        },
+      })
+    ).status,
+    404
+  );
+
+  // Body deviceId mismatch rejected.
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${reqCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: {
+          deviceId: bobDev.paired.device.id,
+          status: 'succeeded',
+          result: { appConsentGranted: true, osPermissionGranted: true },
+        },
+      })
+    ).status,
+    400
+  );
+
+  // Malformed ack payloads rejected (wrong commandType, bad errorCode, missing result flags).
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${reqCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: {
+          status: 'succeeded',
+          commandType: 'DISCONNECT',
+          result: { sessionStopped: true },
+        },
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${reqCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: { status: 'failed', errorCode: 'arbitrary bad code' },
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${reqCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: { status: 'succeeded', result: { appConsentGranted: true } },
+      })
+    ).status,
+    400
+  );
+
+  // Concurrent valid success acks: exact-once succeeded audit log and idempotent second response.
+  const [ack1, ack2] = await Promise.all([
+    h.call(`/api/device/commands/${reqCmdId}/ack`, {
+      method: 'POST',
+      headers: { Authorization: `Device ${devCred}` },
+      json: {
+        status: 'succeeded',
+        commandType: 'REQUEST_CAPABILITY',
+        result: { appConsentGranted: true, osPermissionGranted: true, sessionReady: true },
+      },
+    }),
+    h.call(`/api/device/commands/${reqCmdId}/ack`, {
+      method: 'POST',
+      headers: { Authorization: `Device ${devCred}` },
+      json: {
+        status: 'succeeded',
+        commandType: 'REQUEST_CAPABILITY',
+        result: { appConsentGranted: true, osPermissionGranted: true, sessionReady: true },
+      },
+    }),
+  ]);
+  assert.equal(ack1.status, 200);
+  assert.equal(ack2.status, 200);
+  const ack1Body = (await ack1.json()) as {
+    idempotent: boolean;
+    command: { status: string };
+    device: { capabilities: { location: { status: string; ownerConsentGranted: boolean } } };
+  };
+  const ack2Body = (await ack2.json()) as { idempotent: boolean; command: { status: string } };
+  assert.equal(ack1Body.command.status, 'succeeded');
+  assert.equal(ack2Body.command.status, 'succeeded');
+  assert.equal([ack1Body.idempotent, ack2Body.idempotent].filter((v) => v === false).length, 1);
+  assert.equal(ack1Body.device.capabilities.location.status, 'connected');
+  assert.equal(ack1Body.device.capabilities.location.ownerConsentGranted, true);
+
+  const succeededAudits = (
+    h.sqlite
+      .prepare(`SELECT COUNT(*) AS c FROM audit_logs WHERE device_id = ? AND event_key = 'commandSucceeded'`)
+      .get(devId) as { c: number }
+  ).c;
+  assert.equal(succeededAudits, 1);
+
+  // Revoke capability immediately clears backend authorization and queues REVOKE_CAPABILITY.
+  const revokeRes = await h.call(`/api/devices/${devId}/capabilities/location`, {
+    method: 'PATCH',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+    json: { grant: false },
+  });
+  const revokeBody = (await revokeRes.json()) as {
+    capabilities: { location: { status: string; ownerConsentGranted: boolean } };
+    command: { id: string; commandType: string; status: string };
+  };
+  assert.equal(revokeBody.capabilities.location.ownerConsentGranted, false);
+  assert.equal(revokeBody.capabilities.location.status, 'awaiting_permission');
+  assert.equal(revokeBody.command.commandType, 'REVOKE_CAPABILITY');
+  assert.equal(revokeBody.command.status, 'pending');
+
+  // Cannot claim REVOKE_CAPABILITY succeeded when operationStopped is false.
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${revokeBody.command.id}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: {
+          status: 'succeeded',
+          result: { operationStopped: false, osPermissionRevoked: false },
+        },
+      })
+    ).status,
+    400
+  );
+
+  // Failure ack records failed status and safe errorCode.
+  const failAck = await h.call(`/api/device/commands/${revokeBody.command.id}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: { status: 'failed', errorCode: 'RESOURCE_BUSY' },
+  });
+  assert.equal(failAck.status, 200);
+  const failBody = (await failAck.json()) as { command: { status: string; errorCode: string } };
+  assert.equal(failBody.command.status, 'failed');
+  assert.equal(failBody.command.errorCode, 'RESOURCE_BUSY');
+
+  // Offline DISCONNECT command expires after TTL and cannot be acked as succeeded.
+  const discRes = await h.call(`/api/devices/${devId}/connection`, {
+    method: 'POST',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+    json: { status: 'offline' },
+  });
+  const discCmdId = ((await discRes.json()) as { command: { id: string } }).command.id;
+  h.advanceMs(COMMAND_TTL_MS + 1000);
+
+  const expiredAck = await h.call(`/api/device/commands/${discCmdId}/ack`, {
+    method: 'POST',
+    headers: { Authorization: `Device ${devCred}` },
+    json: { status: 'succeeded', result: { sessionStopped: true } },
+  });
+  assert.equal(expiredAck.status, 409);
+  assert.equal(((await expiredAck.json()) as { error: { code: string } }).error.code, 'COMMAND_EXPIRED');
+
+  const expiredGet = (await (
+    await h.call(`/api/devices/${devId}/commands/${discCmdId}`, {
+      headers: { Cookie: alice.cookieHeader },
+    })
+  ).json()) as { status: string };
+  assert.equal(expiredGet.status, 'expired');
+
+  // Command list pagination and status filter validation.
+  const filteredExpired = (await (
+    await h.call(`/api/devices/${devId}/commands?status=expired&limit=5&offset=0`, {
+      headers: { Cookie: alice.cookieHeader },
+    })
+  ).json()) as { commands: Array<{ id: string; status: string }>; hasMore: boolean };
+  assert.equal(filteredExpired.commands.length, 1);
+  assert.equal(filteredExpired.commands[0].id, discCmdId);
+  assert.equal(filteredExpired.hasMore, false);
+  assert.equal(
+    (await h.call(`/api/devices/${devId}/commands?status=invalid`, { headers: { Cookie: alice.cookieHeader } })).status,
+    400
+  );
+
+  // Removing device immediately revokes credential so ack returns 401.
+  await h.call(`/api/devices/${devId}`, {
+    method: 'DELETE',
+    headers: {
+      Origin: h.baseOrigin,
+      Cookie: alice.cookieHeader,
+      'X-CSRF-Token': alice.csrfToken,
+    },
+  });
+  assert.equal(
+    (
+      await h.call(`/api/device/commands/${discCmdId}/ack`, {
+        method: 'POST',
+        headers: { Authorization: `Device ${devCred}` },
+        json: { status: 'succeeded', result: { sessionStopped: true } },
+      })
+    ).status,
+    401
+  );
 });

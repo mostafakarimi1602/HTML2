@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Battery,
@@ -14,6 +14,7 @@ import {
 import { DashboardLayout } from '../../layouts/DashboardLayout';
 import { useLanguage } from '../../hooks/useLanguage';
 import { useToast } from '../../hooks/useToast';
+import { useVisibilityPolling } from '../../hooks/useVisibilityPolling';
 import { isUnavailableApiError } from '../../services/apiClient';
 import { deviceService, type PairingCodeResponse } from '../../services/deviceService';
 import { formatDateTime, formatNumber, formatRelativeTime } from '../../translations';
@@ -33,6 +34,8 @@ export function DevicesPage() {
 
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
   const [loadState, setLoadState] = useState<LoadState>('loading');
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState(false);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
 
@@ -47,11 +50,13 @@ export function DevicesPage() {
   const [deviceToRemove, setDeviceToRemove] = useState<ManagedDevice | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  const loadDevices = async () => {
+  const loadDevices = useCallback(async () => {
     setLoadState('loading');
+    setRefreshError(false);
     const res = await deviceService.listDevices();
     if (res.ok && res.data) {
       setDevices(res.data);
+      setLastRefreshedAt(new Date().toISOString());
       setLoadState('ready');
     } else {
       setDevices([]);
@@ -63,11 +68,29 @@ export function DevicesPage() {
         setLoadState('error');
       }
     }
-  };
+  }, []);
+
+  const refreshDevicesSilently = useCallback(async () => {
+    const res = await deviceService.listDevices();
+    if (res.ok && res.data) {
+      setDevices(res.data);
+      setLastRefreshedAt(new Date().toISOString());
+      setRefreshError(false);
+    } else {
+      // Preserve previously loaded valid data during transient network/server errors.
+      setRefreshError(true);
+    }
+  }, []);
 
   useEffect(() => {
-    loadDevices();
-  }, []);
+    void loadDevices();
+  }, [loadDevices]);
+
+  useVisibilityPolling({
+    intervalMs: 4000,
+    enabled: loadState === 'ready',
+    onPoll: refreshDevicesSilently,
+  });
 
   const openPairModal = () => {
     setPairingError(null);
@@ -165,6 +188,16 @@ export function DevicesPage() {
             <p className="text-sm text-slate-500 dark:text-slate-400">
               {t.devices.subtitle}
             </p>
+            {loadState === 'ready' && lastRefreshedAt && (
+              <p className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                {t.devices.lastRefreshedLabel} {formatDateTime(lastRefreshedAt, language)}
+              </p>
+            )}
+            {refreshError && loadState === 'ready' && (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                {t.devices.refreshErrorKeepingData}
+              </p>
+            )}
           </div>
           <Button onClick={openPairModal}>
             <Plus className="h-4 w-4 shrink-0" />

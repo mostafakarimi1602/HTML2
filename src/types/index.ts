@@ -48,6 +48,68 @@ export interface ManagedDevice {
   capabilities: Record<Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>, CapabilityState>;
 }
 
+export type DeviceCommandType = 'REQUEST_CAPABILITY' | 'REVOKE_CAPABILITY' | 'DISCONNECT';
+export type DeviceCommandStatus = 'pending' | 'delivered' | 'succeeded' | 'failed' | 'expired';
+
+export interface CapabilityCommandPayload {
+  capability: Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
+}
+
+export interface DisconnectCommandPayload {
+  reason: 'owner_requested';
+}
+
+export type DeviceCommandPayload = CapabilityCommandPayload | DisconnectCommandPayload;
+
+export interface RequestCapabilityAckResult {
+  appConsentGranted: boolean;
+  osPermissionGranted: boolean;
+  sessionReady?: boolean;
+}
+
+export interface RevokeCapabilityAckResult {
+  operationStopped: boolean;
+  osPermissionRevoked?: boolean;
+}
+
+export interface DisconnectAckResult {
+  sessionStopped: boolean;
+  resourcesReleased?: boolean;
+}
+
+export type DeviceCommandResult =
+  | RequestCapabilityAckResult
+  | RevokeCapabilityAckResult
+  | DisconnectAckResult;
+
+export interface DeviceCommand {
+  id: string;
+  deviceId: string;
+  commandType: DeviceCommandType;
+  payload: DeviceCommandPayload;
+  status: DeviceCommandStatus;
+  createdAt: string;
+  expiresAt: string;
+  deliveredAt: string | null;
+  acknowledgedAt: string | null;
+  completedAt: string | null;
+  result: DeviceCommandResult | null;
+  errorCode: string | null;
+  attemptCount: number;
+  updatedAt: string;
+}
+
+export interface DeviceCommandListResponse {
+  commands: DeviceCommand[];
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+export type DeviceActionResponse = ManagedDevice & {
+  command?: DeviceCommand;
+};
+
 export interface ActivityEvent {
   id: string;
   deviceId: string | null;
