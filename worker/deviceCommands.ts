@@ -12,13 +12,17 @@ import type { D1Database, D1PreparedStatement, Env } from './env.ts';
 
 export const BATCH_ASSERT_ABORT_MARKER = '__batch_assert_abort__';
 
+const BATCH_ASSERT_ROLE_CHECK_RE =
+  /(?:^|:\s*)CHECK constraint failed:\s*role IN \('owner',\s*'admin'\)(?:\s*:\s*SQLITE_[A-Z_]+|\s*)$/i;
+
 /**
  * Builds a D1/SQLite transaction-abort assertion statement for env.DB.batch().
  * When failureConditionSql evaluates to FALSE, 0 rows are inserted (no-op).
- * When failureConditionSql evaluates to TRUE, it violates users.role and
- * users.registered_via CHECK constraints (even if PRAGMA foreign_keys is OFF,
- * and independent of any triggers on audit_logs, devices, device_capabilities,
- * or device_commands), forcing SQLite / D1 to roll back every earlier statement
+ * When failureConditionSql evaluates to TRUE, it keeps registered_via valid
+ * ('android') and intentionally violates only the users.role CHECK constraint
+ * (role IN ('owner', 'admin')), even if PRAGMA foreign_keys is OFF and
+ * independent of any triggers on audit_logs, devices, device_capabilities,
+ * or device_commands, forcing SQLite / D1 to roll back every earlier statement
  * in the same batch transaction.
  */
 export function buildBatchRollbackAssertion(
@@ -45,14 +49,19 @@ export function buildBatchRollbackAssertion(
       'batch_assert_abort',
       nowIso,
       nowIso,
-      BATCH_ASSERT_ABORT_MARKER,
+      'android',
       ...bindings
     );
 }
 
+/**
+ * Matches only the intentional users.role CHECK constraint violation raised by
+ * buildBatchRollbackAssertion (including Cloudflare D1 error prefixes/suffixes),
+ * so unrelated CHECK constraint failures are never masked as assertion aborts.
+ */
 export function isBatchInvariantAbortError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
-  return /CHECK constraint failed/i.test(message);
+  return BATCH_ASSERT_ROLE_CHECK_RE.test(message);
 }
 
 export function isUniqueConstraintError(err: unknown): boolean {
