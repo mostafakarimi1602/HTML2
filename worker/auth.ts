@@ -24,6 +24,11 @@ import {
   readJsonBody,
 } from './http.ts';
 import { checkRateLimit } from './rateLimit.ts';
+import {
+  buildBatchRollbackAssertion,
+  isBatchInvariantAbortError,
+  isUniqueConstraintError,
+} from './deviceCommands.ts';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RESET_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -492,19 +497,29 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
 
       const hashed = await hashPassword(password);
       const userId = generateId('usr');
+      const sessionId = generateId('sess');
+      const auditId = generateId('evt');
+      const token = generateOpaqueToken();
+      const tokenHash = await sha256Hex(token);
+      const issuedAt = nowIso;
+      const expiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
       const orgName =
         typeof organizationName === 'string' && organizationName.trim().length >= 2
           ? organizationName.trim().slice(0, 120)
           : 'NexaControl Workspace';
+      const label = deriveDeviceLabel(deviceLabel, 'android', userAgent);
+      const safeUserAgent = userAgent.slice(0, 240);
+      const auditDetail = `Account registered via Android app (${normalizedEmail})`.slice(0, 240);
+      const auditActor = cleanedName.slice(0, 120);
 
       try {
-        await env.DB.prepare(
-          `INSERT INTO users (
-            id, full_name, email, password_hash, password_salt, password_iterations,
-            registered_via, role, organization_name, two_factor_enabled, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'android', 'owner', ?, 0, ?, ?)`
-        )
-          .bind(
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO users (
+              id, full_name, email, password_hash, password_salt, password_iterations,
+              registered_via, role, organization_name, two_factor_enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'android', 'owner', ?, 0, ?, ?)`
+          ).bind(
             userId,
             cleanedName,
             normalizedEmail,
@@ -514,11 +529,52 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
             orgName,
             nowIso,
             nowIso
-          )
-          .run();
+          ),
+          env.DB.prepare(
+            `INSERT INTO sessions (
+              id, user_id, token_hash, client, device_label, user_agent, ip_masked,
+              created_at, last_seen_at, expires_at, revoked_at
+            ) VALUES (?, ?, ?, 'android', ?, ?, ?, ?, ?, ?, NULL)`
+          ).bind(
+            sessionId,
+            userId,
+            tokenHash,
+            label,
+            safeUserAgent,
+            ipMasked,
+            issuedAt,
+            issuedAt,
+            expiresAt
+          ),
+          env.DB.prepare(
+            `INSERT INTO audit_logs (
+              id, user_id, category, severity, event_key, detail_text, actor, created_at
+            ) VALUES (?, ?, 'account', 'info', 'accountRegistered', ?, ?, ?)`
+          ).bind(auditId, userId, auditDetail, auditActor, nowIso),
+          buildBatchRollbackAssertion(
+            env.DB,
+            `NOT EXISTS (
+               SELECT 1 FROM users
+               WHERE id = ? AND email = ? AND registered_via = 'android'
+             )
+             OR NOT EXISTS (
+               SELECT 1 FROM sessions
+               WHERE id = ? AND user_id = ? AND token_hash = ? AND client = 'android' AND revoked_at IS NULL
+             )
+             OR NOT EXISTS (
+               SELECT 1 FROM audit_logs
+               WHERE id = ? AND user_id = ? AND category = 'account' AND event_key = 'accountRegistered'
+             )`,
+            [userId, normalizedEmail, sessionId, userId, tokenHash, auditId, userId],
+            nowIso
+          ),
+        ]);
       } catch (err) {
+        if (isBatchInvariantAbortError(err)) {
+          return errorResponse(request, env, 500, 'INTERNAL_ERROR', 'Unable to create account.');
+        }
         const msg = err instanceof Error ? err.message : '';
-        if (msg.toLowerCase().includes('unique')) {
+        if (isUniqueConstraintError(err) && /users\.email\b/i.test(msg)) {
           return errorResponse(
             request,
             env,
@@ -542,18 +598,14 @@ export function createAuthHandler(options: AuthHandlerOptions = {}) {
         isDemo: false,
       };
 
-      const label = deriveDeviceLabel(deviceLabel, 'android', userAgent);
-      const session = await createSession(env, user, 'android', label, userAgent, ipMasked, nowMs);
-      await writeAuditLog(
-        env,
-        userId,
-        'account',
-        'info',
-        'accountRegistered',
-        `Account registered via Android app (${normalizedEmail})`,
-        cleanedName,
-        nowIso
-      );
+      const session: AuthSession & { token: string } = {
+        user,
+        token,
+        tokenType: 'Bearer',
+        sessionId,
+        issuedAt,
+        expiresAt,
+      };
 
       return jsonResponse(request, env, session, 201);
     }

@@ -767,3 +767,275 @@ test('Upgrade compatibility: 0004 preserves existing 0001-0003 users, passwords,
   );
   assert.equal(upgradedLogin.status, 200);
 });
+
+test('Atomic registration creates exactly one user, one session, and one accountRegistered audit log', async () => {
+  const h = createHarness();
+  const { res, data } = await registerAndroidUser(h, {
+    fullName: 'Nima Karimi',
+    email: 'nima.atomic@gmail.com',
+    password: 'StrongPassword123',
+    deviceLabel: 'Samsung S24',
+  });
+
+  assert.equal(res.status, 201);
+  assert.equal(data.user.email, 'nima.atomic@gmail.com');
+  assert.equal(data.user.registeredVia, 'android');
+  assert.equal((data as { tokenType?: string }).tokenType, 'Bearer');
+  assert.ok(typeof (data as { issuedAt?: string }).issuedAt === 'string');
+  assert.ok(typeof (data as { expiresAt?: string }).expiresAt === 'string');
+
+  const userCount = h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number };
+  const sessionCount = h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number };
+  const auditCount = h.sqlite
+    .prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE event_key = 'accountRegistered'")
+    .get() as { c: number };
+
+  assert.equal(userCount.c, 1);
+  assert.equal(sessionCount.c, 1);
+  assert.equal(auditCount.c, 1);
+
+  const sessionRow = h.sqlite
+    .prepare(
+      `SELECT id, user_id, token_hash, client, device_label, ip_masked, user_agent, created_at, last_seen_at, expires_at, revoked_at
+       FROM sessions WHERE id = ?`
+    )
+    .get(data.sessionId) as Record<string, unknown>;
+  assert.ok(sessionRow);
+  assert.equal(sessionRow.user_id, data.user.id);
+  assert.equal(sessionRow.client, 'android');
+  assert.equal(sessionRow.device_label, 'Samsung S24');
+  assert.equal(sessionRow.token_hash, await sha256Hex(data.token));
+  assert.equal(sessionRow.revoked_at, null);
+  assert.equal(sessionRow.created_at, sessionRow.last_seen_at);
+  assert.equal(sessionRow.created_at, (data as { issuedAt?: string }).issuedAt);
+  assert.equal(sessionRow.expires_at, (data as { expiresAt?: string }).expiresAt);
+
+  const auditRow = h.sqlite
+    .prepare('SELECT user_id, category, severity, event_key, actor, detail_text FROM audit_logs')
+    .get() as Record<string, unknown>;
+  assert.equal(auditRow.user_id, data.user.id);
+  assert.equal(auditRow.category, 'account');
+  assert.equal(auditRow.severity, 'info');
+  assert.equal(auditRow.event_key, 'accountRegistered');
+  assert.equal(auditRow.actor, 'Nima Karimi');
+  assert.ok(String(auditRow.detail_text).includes('nima.atomic@gmail.com'));
+});
+
+test('Atomic registration rolls back all three tables when a BEFORE INSERT trigger ignores session insert', async () => {
+  const h = createHarness();
+  h.sqlite.exec(`
+    CREATE TRIGGER trg_ignore_session_insert
+    BEFORE INSERT ON sessions
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const { res, data } = await registerAndroidUser(h, {
+    email: 'ignore.session@gmail.com',
+    password: 'StrongPassword123',
+  });
+
+  assert.equal(res.status, 500);
+  assert.equal(data.error?.code, 'INTERNAL_ERROR');
+  assert.equal(data.token, undefined);
+
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, 0);
+
+  // Clean retry succeeds once the trigger is removed
+  h.sqlite.exec('DROP TRIGGER trg_ignore_session_insert;');
+  const retry = await registerAndroidUser(h, {
+    email: 'ignore.session@gmail.com',
+    password: 'StrongPassword123',
+    ip: '203.0.113.22',
+  });
+  assert.equal(retry.res.status, 201);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, 1);
+});
+
+test('Atomic registration rolls back all three tables when a BEFORE INSERT trigger ignores accountRegistered audit insert', async () => {
+  const h = createHarness();
+  h.sqlite.exec(`
+    CREATE TRIGGER trg_ignore_register_audit
+    BEFORE INSERT ON audit_logs
+    WHEN NEW.event_key = 'accountRegistered'
+    BEGIN
+      SELECT RAISE(IGNORE);
+    END;
+  `);
+
+  const { res, data } = await registerAndroidUser(h, {
+    email: 'ignore.audit@gmail.com',
+    password: 'StrongPassword123',
+  });
+
+  assert.equal(res.status, 500);
+  assert.equal(data.error?.code, 'INTERNAL_ERROR');
+  assert.equal(data.token, undefined);
+
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, 0);
+
+  // Clean retry succeeds once the trigger is removed
+  h.sqlite.exec('DROP TRIGGER trg_ignore_register_audit;');
+  const retry = await registerAndroidUser(h, {
+    email: 'ignore.audit@gmail.com',
+    password: 'StrongPassword123',
+    ip: '203.0.113.23',
+  });
+  assert.equal(retry.res.status, 201);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, 1);
+});
+
+test('Atomic registration rolls back user and audit log when session INSERT throws a real SQLite error', async () => {
+  const h = createHarness();
+  h.sqlite.exec(`
+    CREATE TRIGGER trg_abort_session_insert
+    BEFORE INSERT ON sessions
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_session_insert_failure');
+    END;
+  `);
+
+  const res = await h.call('/api/auth/register', {
+    method: 'POST',
+    ip: '203.0.113.24',
+    json: {
+      fullName: 'Abort Test',
+      email: 'abort.session@gmail.com',
+      password: 'StrongPassword123',
+      client: 'android',
+      deviceLabel: 'Pixel 8',
+    },
+  });
+
+  const rawBody = await res.text();
+  assert.equal(res.status, 500);
+  assert.ok(!rawBody.includes('simulated_session_insert_failure'));
+  assert.ok(!rawBody.includes('SQLITE'));
+  const parsed = JSON.parse(rawBody) as { token?: string; error?: { code: string } };
+  assert.equal(parsed.error?.code, 'INTERNAL_ERROR');
+  assert.equal(parsed.token, undefined);
+
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 0);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM audit_logs').get() as { c: number }).c, 0);
+});
+
+test('Atomic registration preserves existing account data untouched on duplicate email (409)', async () => {
+  const h = createHarness();
+  const first = await registerAndroidUser(h, {
+    fullName: 'Original Owner',
+    email: 'keep.original@gmail.com',
+    password: 'OriginalPassword1',
+    ip: '203.0.113.25',
+  });
+  assert.equal(first.res.status, 201);
+
+  const beforeUser = h.sqlite
+    .prepare('SELECT id, full_name, email, password_hash, password_salt, organization_name FROM users WHERE id = ?')
+    .get(first.data.user.id) as Record<string, unknown>;
+
+  const dup = await registerAndroidUser(h, {
+    fullName: 'Overwrite Attempt',
+    email: 'KEEP.ORIGINAL@gmail.com',
+    password: 'DifferentPassword2',
+    ip: '203.0.113.26',
+  });
+  assert.equal(dup.res.status, 409);
+  assert.equal(dup.data.error?.code, 'EMAIL_EXISTS');
+  assert.equal(dup.data.token, undefined);
+
+  const afterUser = h.sqlite
+    .prepare('SELECT id, full_name, email, password_hash, password_salt, organization_name FROM users WHERE id = ?')
+    .get(first.data.user.id) as Record<string, unknown>;
+  assert.deepEqual(afterUser, beforeUser);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 1);
+  assert.equal(
+    (h.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE event_key = 'accountRegistered'").get() as { c: number }).c,
+    1
+  );
+});
+
+test('Concurrent duplicate registrations allow exactly one winner via DB UNIQUE constraint with zero orphan rows', async () => {
+  const h = createHarness();
+  // Note: node:sqlite (:memory:) serializes transactions in-process with BEGIN IMMEDIATE.
+  // Because hashPassword() yields asynchronously between the email pre-check and env.DB.batch(),
+  // Promise.all exercises the real TOCTOU race path against SQLite UNIQUE constraint rollback,
+  // but does not replace distributed multi-isolate Cloudflare D1 staging concurrency verification.
+  let batchCalls = 0;
+  const origBatch = h.env.DB.batch.bind(h.env.DB);
+  h.env.DB.batch = async (statements) => {
+    batchCalls += 1;
+    return origBatch(statements);
+  };
+
+  const [r1, r2] = await Promise.all([
+    registerAndroidUser(h, {
+      fullName: 'Race One',
+      email: 'race.user@gmail.com',
+      password: 'RacePassword1',
+      ip: '203.0.113.30',
+    }),
+    registerAndroidUser(h, {
+      fullName: 'Race Two',
+      email: 'RACE.USER@gmail.com',
+      password: 'RacePassword2',
+      ip: '203.0.113.31',
+    }),
+  ]);
+
+  assert.equal(batchCalls, 2);
+  const statuses = [r1.res.status, r2.res.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [201, 409]);
+
+  const loser = r1.res.status === 409 ? r1 : r2;
+  assert.equal(loser.data.error?.code, 'EMAIL_EXISTS');
+  assert.equal(loser.data.token, undefined);
+
+  const winner = r1.res.status === 201 ? r1 : r2;
+  assert.ok(typeof winner.data.token === 'string' && winner.data.token.length >= 32);
+
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c, 1);
+  assert.equal((h.sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c, 1);
+  assert.equal(
+    (h.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE event_key = 'accountRegistered'").get() as { c: number }).c,
+    1
+  );
+  const sessionRow = h.sqlite.prepare('SELECT user_id, token_hash FROM sessions').get() as {
+    user_id: string;
+    token_hash: string;
+  };
+  assert.equal(sessionRow.user_id, winner.data.user.id);
+  assert.equal(sessionRow.token_hash, await sha256Hex(winner.data.token));
+});
+
+test('Atomic registration returns raw token only in HTTP response and stores only its SHA-256 hash in D1', async () => {
+  const h = createHarness();
+  const { res, data } = await registerAndroidUser(h, {
+    email: 'hash.only@gmail.com',
+    password: 'HashOnlyPassword1',
+    ip: '203.0.113.35',
+  });
+
+  assert.equal(res.status, 201);
+  assert.ok(typeof data.token === 'string' && data.token.length >= 32);
+
+  const expectedHash = await sha256Hex(data.token);
+  const usersDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM users').all());
+  const sessionsDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM sessions').all());
+  const auditsDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM audit_logs').all());
+
+  assert.ok(!usersDump.includes(data.token));
+  assert.ok(!sessionsDump.includes(data.token));
+  assert.ok(!auditsDump.includes(data.token));
+  assert.ok(sessionsDump.includes(expectedHash));
+});
