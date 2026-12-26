@@ -10,6 +10,7 @@ import type {
 } from '../types';
 import { apiRequest } from './apiClient';
 import { authService } from './authService';
+import { normalizePairingHints, validatePairingCodeResponse } from '../utils/pairingCode';
 
 type ModifiableCapability = Exclude<DeviceCapabilityKey, 'overview' | 'connectionSettings'>;
 
@@ -67,12 +68,46 @@ export const deviceService = {
     deviceNameHint?: string;
     ownerLabelHint?: string;
   }): Promise<ApiResult<PairingCodeResponse>> {
-    return apiRequest<PairingCodeResponse>('/api/devices/pairing-codes', {
+    const normalized = normalizePairingHints(input);
+    if (!normalized.ok) {
+      return {
+        ok: false,
+        source: 'api',
+        error: {
+          code: normalized.code,
+          message: normalized.message,
+        },
+      };
+    }
+
+    const result = await apiRequest<PairingCodeResponse>('/api/devices/pairing-codes', {
       method: 'POST',
-      body: input ?? {},
+      body: normalized.body,
       credentials: 'include',
       csrfToken: authService.getCsrfToken() ?? undefined,
     });
+
+    if (!result.ok) {
+      return result;
+    }
+
+    const validated = validatePairingCodeResponse(result.data);
+    if (!validated) {
+      return {
+        ok: false,
+        source: 'api',
+        error: {
+          code: 'INVALID_PAIRING_RESPONSE',
+          message: 'Pairing service returned an unexpected response.',
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      source: 'api',
+      data: validated,
+    };
   },
 
   async removeDevice(id: string): Promise<ApiResult<ManagedDevice[]>> {
